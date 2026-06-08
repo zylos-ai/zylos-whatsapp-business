@@ -23,6 +23,7 @@ const OUTSIDE_WINDOW_ERROR = 'outside_24h_window: free-form not allowed; send an
 const INBOUND_MEDIA_TYPES = new Set(['image', 'document', 'audio', 'video']);
 const SKIP_MEDIA_TYPES = new Set(['location', 'contacts', 'sticker']);
 const OUTBOUND_MEDIA_TYPES = new Set(['image', 'document']);
+const RECEIPT_STATUSES = new Set(['sent', 'delivered', 'read', 'failed']);
 
 function asArray(value) {
   return Array.isArray(value) ? value : [];
@@ -100,6 +101,58 @@ export function extractWebhookMessages(body, credentials, deduper) {
   }
 
   return parsed;
+}
+
+export function extractWebhookStatuses(body, credentials) {
+  const ownNumber = ownPhoneNumber(credentials);
+  const parsed = [];
+
+  for (const entry of asArray(body?.entry)) {
+    for (const change of asArray(entry?.changes)) {
+      const value = change?.value || {};
+      const metadataPhoneNumberId = String(value?.metadata?.phone_number_id || '');
+      if (!ownNumber || metadataPhoneNumberId !== ownNumber) {
+        continue;
+      }
+
+      for (const receipt of asArray(value.statuses)) {
+        const status = String(receipt?.status || '');
+        const id = String(receipt?.id || '');
+        if (!id || !RECEIPT_STATUSES.has(status)) continue;
+
+        parsed.push({
+          phone_number_id: metadataPhoneNumberId,
+          id,
+          status,
+          recipient_id: String(receipt?.recipient_id || ''),
+          timestamp: String(receipt?.timestamp || ''),
+          errors: asArray(receipt?.errors).map(error => ({
+            code: error?.code,
+            title: String(error?.title || ''),
+            message: String(error?.message || '')
+          }))
+        });
+      }
+    }
+  }
+
+  return parsed;
+}
+
+function formatReceiptErrors(errors) {
+  if (!errors.length) return 'none';
+  return errors
+    .map(error => `code=${error.code ?? ''} title="${error.title}" message="${error.message}"`)
+    .join('; ');
+}
+
+export function logWebhookStatus(status) {
+  const base = `outbound=${status.id} recipient=${status.recipient_id} timestamp=${status.timestamp}`;
+  if (status.status === 'failed') {
+    console.error(`${LOG} Delivery receipt failed ${base} errors=${formatReceiptErrors(status.errors)}`);
+    return;
+  }
+  console.info(`${LOG} Delivery receipt ${status.status} ${base}`);
 }
 
 export async function handleInboundMessage(event, {
@@ -480,6 +533,11 @@ export function registerRoutes(app, {
 
     queueMicrotask(async () => {
       try {
+        const statuses = extractWebhookStatuses(body, credentials);
+        for (const status of statuses) {
+          logWebhookStatus(status);
+        }
+
         const events = extractWebhookMessages(body, credentials, deduper);
         for (const event of events) {
           await messageHandler(event);

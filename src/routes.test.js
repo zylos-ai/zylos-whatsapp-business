@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import request from 'supertest';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDeduper } from './lib/dedup.js';
 import { createApp } from './routes.js';
 
@@ -51,6 +51,35 @@ function payload({
   };
 }
 
+function statusPayload({
+  phoneNumberId = 'phone-1',
+  id = 'wamid.out',
+  status = 'delivered',
+  recipientId = '15551234567',
+  timestamp = '1780900001',
+  errors = []
+} = {}) {
+  return {
+    object: 'whatsapp_business_account',
+    entry: [{
+      id: 'entry-1',
+      changes: [{
+        field: 'messages',
+        value: {
+          metadata: { phone_number_id: phoneNumberId },
+          statuses: [{
+            id,
+            status,
+            recipient_id: recipientId,
+            timestamp,
+            ...(errors.length ? { errors } : {})
+          }]
+        }
+      }]
+    }]
+  };
+}
+
 async function flushAsyncProcessing() {
   await new Promise(resolve => setImmediate(resolve));
 }
@@ -68,6 +97,10 @@ describe('webhook routes', () => {
         processed.push(event);
       }
     });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it('verifies GET handshake and echoes challenge verbatim', async () => {
@@ -222,6 +255,95 @@ describe('webhook routes', () => {
 
     await flushAsyncProcessing();
     expect(processed.map(event => event.message.id)).toEqual(['wamid.dup']);
+  });
+
+  it('logs status-only webhooks without forwarding them as messages', async () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const raw = JSON.stringify(statusPayload({ status: 'delivered', id: 'wamid.out.delivered' }));
+
+    await request(app)
+      .post('/webhook')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', sign(raw))
+      .send(raw)
+      .expect(200);
+
+    await flushAsyncProcessing();
+    expect(processed).toEqual([]);
+    expect(infoSpy).toHaveBeenCalledWith(expect.stringContaining('Delivery receipt delivered outbound=wamid.out.delivered'));
+  });
+
+  it('logs failed status receipts prominently with error details', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const raw = JSON.stringify(statusPayload({
+      status: 'failed',
+      id: 'wamid.out.failed',
+      errors: [{
+        code: 131047,
+        title: 'Re-engagement message',
+        message: 'Message failed outside customer care window'
+      }]
+    }));
+
+    await request(app)
+      .post('/webhook')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', sign(raw))
+      .send(raw)
+      .expect(200);
+
+    await flushAsyncProcessing();
+    expect(processed).toEqual([]);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('Delivery receipt failed outbound=wamid.out.failed'));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('code=131047'));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('Re-engagement message'));
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('outside customer care window'));
+  });
+
+  it('handles mixed messages and statuses in the same webhook', async () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const body = payload({ id: 'wamid.mixed' });
+    body.entry[0].changes[0].value.statuses = [{
+      id: 'wamid.out.sent',
+      status: 'sent',
+      recipient_id: '15551234567',
+      timestamp: '1780900002'
+    }];
+    const raw = JSON.stringify(body);
+
+    await request(app)
+      .post('/webhook')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', sign(raw))
+      .send(raw)
+      .expect(200);
+
+    await flushAsyncProcessing();
+    expect(infoSpy).toHaveBeenCalledWith(expect.stringContaining('Delivery receipt sent outbound=wamid.out.sent'));
+    expect(processed.map(event => event.message.id)).toEqual(['wamid.mixed']);
+  });
+
+  it('drops status receipts for phone_number_id mismatches', async () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const raw = JSON.stringify(statusPayload({
+      phoneNumberId: 'other-phone',
+      status: 'failed',
+      id: 'wamid.out.drop',
+      errors: [{ code: 1, title: 'drop', message: 'drop' }]
+    }));
+
+    await request(app)
+      .post('/webhook')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', sign(raw))
+      .send(raw)
+      .expect(200);
+
+    await flushAsyncProcessing();
+    expect(processed).toEqual([]);
+    expect(infoSpy).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
   });
 
   it('reports health without exposing secrets', async () => {
