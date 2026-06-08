@@ -1,25 +1,19 @@
 #!/usr/bin/env node
 /**
- * Configure hook for zylos-whatsapp-business
+ * Configure hook for zylos-whatsapp-business.
  *
- * Called by zylos after collecting SKILL.md config.required values.
- * Receives a JSON object on stdin and writes component-owned config.json.
- *
- * Example stdin:
- *   { "WHATSAPP-BUSINESS_API_KEY": "secret" }
+ * Receives collected config values as stdin JSON and writes component-owned
+ * config.json. Secrets are stored under credentials and are never logged.
  */
 
 import fs from 'node:fs';
-import path from 'node:path';
-
-const HOME = process.env.HOME;
-const DATA_DIR = path.join(HOME, 'zylos/components/whatsapp-business');
-const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
-const COMPONENT_PREFIX = 'WHATSAPP-BUSINESS_';
-
-const DEFAULT_CONFIG = {
-  enabled: true
-};
+import {
+  CONFIG_MODE,
+  CONFIG_PATH,
+  DEFAULT_CONFIG,
+  mergeConfigWithDefaults
+} from '../src/lib/config.js';
+import { writeJsonAtomic } from '../src/lib/atomic-write.js';
 
 function readStdin() {
   return new Promise((resolve, reject) => {
@@ -31,26 +25,10 @@ function readStdin() {
   });
 }
 
-function readJsonFile(filePath, fallback) {
-  try {
-    if (!fs.existsSync(filePath)) return { ...fallback };
-    return { ...fallback, ...JSON.parse(fs.readFileSync(filePath, 'utf8')) };
-  } catch (err) {
-    throw new Error(`Failed to read ${filePath}: ${err.message}`);
-  }
-}
-
-function writeJsonFile(filePath, value) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(value, null, 2) + '\n');
-  fs.renameSync(tmpPath, filePath);
-}
-
-function configKeyFromRequiredName(name) {
-  return name
-    .replace(new RegExp(`^${COMPONENT_PREFIX}`), '')
-    .toLowerCase();
+function readExistingConfig() {
+  if (!fs.existsSync(CONFIG_PATH)) return mergeConfigWithDefaults(DEFAULT_CONFIG);
+  const parsed = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+  return mergeConfigWithDefaults(parsed);
 }
 
 try {
@@ -64,14 +42,29 @@ try {
     throw new Error('Configure input must be a JSON object');
   }
 
-  const config = readJsonFile(CONFIG_PATH, DEFAULT_CONFIG);
+  const config = readExistingConfig();
+  config.credentials = { ...DEFAULT_CONFIG.credentials, ...(config.credentials || {}) };
+
+  const credentialMap = {
+    WAB_PHONE_NUMBER_ID: 'phone_number_id',
+    WAB_ACCESS_TOKEN: 'access_token',
+    WAB_APP_SECRET: 'app_secret',
+    WAB_VERIFY_TOKEN: 'verify_token',
+    WAB_WABA_ID: 'waba_id'
+  };
+
   for (const [name, value] of Object.entries(collected)) {
     if (value === undefined || value === null || value === '') continue;
-    config[configKeyFromRequiredName(name)] = value;
+    const normalized = String(value);
+    if (credentialMap[name]) {
+      config.credentials[credentialMap[name]] = normalized;
+    } else if (name === 'WAB_GRAPH_VERSION') {
+      config.graph_version = normalized;
+    }
   }
 
-  writeJsonFile(CONFIG_PATH, config);
-  console.log(`[configure] Wrote config to ${CONFIG_PATH}`);
+  writeJsonAtomic(CONFIG_PATH, mergeConfigWithDefaults(config), CONFIG_MODE);
+  console.log(`[configure] Config written to ${CONFIG_PATH}`);
 } catch (err) {
   console.error(`[configure] ${err.message}`);
   process.exit(1);

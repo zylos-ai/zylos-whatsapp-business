@@ -1,54 +1,53 @@
 #!/usr/bin/env node
 /**
- * Post-install hook for zylos-whatsapp-business
+ * Post-install hook for zylos-whatsapp-business.
  *
- * Called by zylos after configure hook and CLI installation.
- * CLI handles: download, npm install, manifest, registration.
- * zylos/agent handles: config collection, configure hook, this hook, service start.
- *
- * This hook handles component-specific setup:
- * - Create subdirectories
- * - Create default config.json when no configure hook values were provided
- * - Verify required config fields if needed
+ * Idempotently prepares the data directory and seeds default config when absent.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  CONFIG_MODE,
+  CONFIG_PATH,
+  DATA_DIR,
+  DEFAULT_CONFIG,
+  mergeConfigWithDefaults
+} from '../src/lib/config.js';
+import { writeJsonAtomic } from '../src/lib/atomic-write.js';
 
-const HOME = process.env.HOME;
-const DATA_DIR = path.join(HOME, 'zylos/components/whatsapp-business');
+console.log('[post-install] Running whatsapp-business setup...\n');
 
-// Minimal initial config - full defaults are in src/lib/config.js
-const INITIAL_CONFIG = {
-  enabled: true
-};
-
-console.log('[post-install] Running whatsapp-business-specific setup...\n');
-
-// 1. Create subdirectories
 console.log('Creating subdirectories...');
+fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(path.join(DATA_DIR, 'media'), { recursive: true });
 fs.mkdirSync(path.join(DATA_DIR, 'logs'), { recursive: true });
-// Add more subdirectories as needed
-// fs.mkdirSync(path.join(DATA_DIR, 'media'), { recursive: true });
+console.log('  - media/');
 console.log('  - logs/');
 
-// 2. Create default config if not exists
-const configPath = path.join(DATA_DIR, 'config.json');
-if (!fs.existsSync(configPath)) {
+if (!fs.existsSync(CONFIG_PATH)) {
   console.log('\nCreating default config.json...');
-  fs.writeFileSync(configPath, JSON.stringify(INITIAL_CONFIG, null, 2));
+  writeJsonAtomic(CONFIG_PATH, mergeConfigWithDefaults(DEFAULT_CONFIG), CONFIG_MODE);
   console.log('  - config.json created');
 } else {
   console.log('\nConfig already exists, skipping.');
 }
 
-// 3. Verify required config fields (customize as needed)
-// Example: Check for required API key in config.json
-// const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-// if (!cfg.api_key) {
-//   console.log('\n[!] api_key not found in config.json');
-// }
-
-// Note: PM2 service is started by Claude after this hook completes.
-
 console.log('\n[post-install] Complete!');
+console.log('\n========================================');
+console.log('  WhatsApp Business Cloud API Setup');
+console.log('========================================');
+console.log('');
+console.log('1. Configure credentials:');
+console.log('   zylos configure whatsapp-business');
+console.log('');
+console.log('2. Register the webhook URL in your Meta App:');
+console.log('   https://<your-domain>/whatsapp-business/webhook');
+console.log('');
+console.log('3. Use the configured verify_token for Meta webhook verification.');
+console.log('');
+console.log('4. Subscribe the WABA to the messages field.');
+console.log('');
+console.log('5. Start or restart the service:');
+console.log('   pm2 restart zylos-whatsapp-business');
+console.log('========================================');

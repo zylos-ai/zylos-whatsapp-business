@@ -1,10 +1,13 @@
 ---
 name: whatsapp-business
 version: 0.1.0
-description: >
-  Official WhatsApp Business Platform (Cloud API) channel for Zylos agents. Use when ...
-  (Include trigger patterns: what user requests should activate this component)
-type: communication  # communication | capability | utility
+description: >-
+  Official WhatsApp Business Cloud API communication channel for Zylos agents.
+  Use when replying to WhatsApp Business DMs, configuring Cloud API credentials,
+  registering the Meta webhook, troubleshooting the WAB channel service, or
+  sending outbound WhatsApp Business messages through C4. This component is
+  separate from the Baileys-based whatsapp channel.
+type: communication
 
 lifecycle:
   npm: true
@@ -20,18 +23,9 @@ lifecycle:
     post-upgrade: hooks/post-upgrade.js
   preserve:
     - config.json
-    - data/
-
-# For HTTP services exposed through Zylos Caddy, prefer a root-internal app:
-# - The component listens on localhost and serves internal routes at /.
-# - Caddy exposes it at /whatsapp-business/*, strips that prefix, and forwards
-#   X-Forwarded-Prefix. Browser URLs should be relative by default and should
-#   use X-Forwarded-Prefix when present.
-# http_routes:
-#   - path: /whatsapp-business/*
-#     type: reverse_proxy
-#     target: localhost:3000
-#     strip_prefix: /whatsapp-business
+    - window-state.json
+    - history
+    - logs/
 
 upgrade:
   repo: zylos-ai/zylos-whatsapp-business
@@ -39,23 +33,64 @@ upgrade:
 
 config:
   required:
-    # Values are collected by zylos and passed to lifecycle.hooks.configure as stdin JSON.
-    # The configure hook decides how to store them in config.json.
-    # - name: WHATSAPP-BUSINESS_API_KEY
-    #   description: API key for whatsapp-business
-    #   sensitive: true
+    - name: WAB_PHONE_NUMBER_ID
+      description: "WhatsApp Business phone number ID (this instance's number)"
+    - name: WAB_ACCESS_TOKEN
+      description: "Graph API access token for sending"
+      sensitive: true
+    - name: WAB_APP_SECRET
+      description: "Meta App secret; verifies inbound X-Hub-Signature-256"
+      sensitive: true
+    - name: WAB_VERIFY_TOKEN
+      description: "Token echoed in the webhook GET verification handshake"
+      sensitive: true
   optional:
-    # - name: WHATSAPP-BUSINESS_DEBUG
-    #   description: Enable debug mode
-    #   default: "false"
+    - name: WAB_WABA_ID
+      description: "WhatsApp Business Account ID (B2 multi-tenant)"
+    - name: WAB_GRAPH_VERSION
+      description: "Graph API version (default v21.0)"
 
-dependencies: []
+http_routes:
+  - path: /whatsapp-business/webhook
+    type: reverse_proxy
+    target: localhost:3987
+    strip_prefix: /whatsapp-business
+  - path: /whatsapp-business/health
+    type: reverse_proxy
+    target: localhost:3987
+    strip_prefix: /whatsapp-business
+
+dependencies:
+  - comm-bridge
 ---
 
-# Whatsapp Business
+# WhatsApp Business
+
+Official WhatsApp Business Cloud API channel for Zylos agents.
+
+## Configuration
+
+Configuration is stored at `~/zylos/components/whatsapp-business/config.json`.
+Run:
 
 ```bash
-# Example usage commands here
+zylos configure whatsapp-business
 ```
 
-Run `node ~/zylos/.claude/skills/whatsapp-business/scripts/<script>.js --help` for all options.
+## Webhook
+
+Register this public webhook URL in the Meta App dashboard:
+
+```text
+https://<your-domain>/whatsapp-business/webhook
+```
+
+Use the configured `WAB_VERIFY_TOKEN` during Meta's verification handshake and
+subscribe the WABA to the `messages` field.
+
+## Service
+
+```bash
+pm2 status zylos-whatsapp-business
+pm2 restart zylos-whatsapp-business
+```

@@ -2,57 +2,84 @@
 /**
  * zylos-whatsapp-business
  *
- * Official WhatsApp Business Platform (Cloud API) channel for Zylos agents
+ * Official WhatsApp Business Platform (Cloud API) channel for Zylos agents.
  */
 
-import { getConfig, watchConfig, DATA_DIR } from './lib/config.js';
+import {
+  DATA_DIR,
+  getConfig,
+  getCredentials,
+  hasRequiredCredentials,
+  stopWatching,
+  watchConfig
+} from './lib/config.js';
 
-// Initialize
-console.log(`[whatsapp-business] Starting...`);
-console.log(`[whatsapp-business] Data directory: ${DATA_DIR}`);
+const LOG = '[whatsapp-business]';
 
-// Load configuration
-let config = getConfig();
-console.log(`[whatsapp-business] Config loaded, enabled: ${config.enabled}`);
+let shuttingDown = false;
+let config = null;
 
-if (!config.enabled) {
-  console.log(`[whatsapp-business] Component disabled in config, exiting.`);
-  process.exit(0);
+function missingCredentialNames(credentials) {
+  return [
+    ['WAB_PHONE_NUMBER_ID', credentials.phone_number_id],
+    ['WAB_ACCESS_TOKEN', credentials.access_token],
+    ['WAB_APP_SECRET', credentials.app_secret],
+    ['WAB_VERIFY_TOKEN', credentials.verify_token]
+  ].filter(([, value]) => !value).map(([name]) => name);
 }
 
-// Watch for config changes
-watchConfig((newConfig) => {
-  console.log(`[whatsapp-business] Config reloaded`);
-  config = newConfig;
-  if (!newConfig.enabled) {
-    console.log(`[whatsapp-business] Component disabled, stopping...`);
-    shutdown();
+function checkCredentialPresence() {
+  const credentials = getCredentials();
+  if (hasRequiredCredentials(credentials)) {
+    console.log(`${LOG} Required credentials present.`);
+    return;
   }
-});
 
-// Main component logic
+  const missing = missingCredentialNames(credentials);
+  console.warn(`${LOG} Missing required credentials: ${missing.join(', ')}. Service will stay up for configuration.`);
+}
+
+function onConfigChange(newConfig) {
+  config = newConfig;
+  console.log(`${LOG} Config reloaded; enabled: ${config.enabled}`);
+  checkCredentialPresence();
+  if (!config.enabled) {
+    console.log(`${LOG} Component disabled; stopping.`);
+    shutdown(0);
+  }
+}
+
 async function main() {
-  // TODO: Implement your component logic here
-  //
-  // Communication components: set up platform SDK, listen for events, forward to C4
-  // Capability components: start HTTP server or other service interface
-  // Utility components: run task and exit (remove the keepalive below)
+  console.log(`${LOG} Starting...`);
+  console.log(`${LOG} Data directory: ${DATA_DIR}`);
 
-  console.log(`[whatsapp-business] Running`);
+  config = getConfig();
+  console.log(`${LOG} Config loaded; enabled: ${config.enabled}; port: ${config.port}`);
+
+  if (!config.enabled) {
+    console.log(`${LOG} Component disabled in config, exiting.`);
+    return;
+  }
+
+  checkCredentialPresence();
+  watchConfig(onConfigChange);
+
+  // C2 mounts the localhost Express app and webhook/internal routes here.
+  console.log(`${LOG} Lifecycle skeleton ready; HTTP server not mounted until C2.`);
 }
 
-// Graceful shutdown
-function shutdown() {
-  console.log(`[whatsapp-business] Shutting down...`);
-  // TODO: Close connections, stop listeners, cleanup
-  process.exit(0);
+function shutdown(code = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`${LOG} Shutting down...`);
+  stopWatching();
+  process.exit(code);
 }
 
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+process.on('SIGINT', () => shutdown(0));
+process.on('SIGTERM', () => shutdown(0));
 
-// Run
-main().catch(err => {
-  console.error(`[whatsapp-business] Fatal error:`, err);
-  process.exit(1);
+main().catch((err) => {
+  console.error(`${LOG} Fatal error: ${err.message}`);
+  shutdown(1);
 });
