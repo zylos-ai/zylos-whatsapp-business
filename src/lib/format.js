@@ -15,6 +15,21 @@ export function buildEndpoint(waId, wamid) {
   return `${String(waId ?? '')}|type:dm|msg:${String(wamid ?? '')}`;
 }
 
+export function parseEndpoint(endpoint) {
+  const [waId, ...parts] = String(endpoint || '').split('|');
+  const result = { waId: String(waId || ''), type: '', msg: '' };
+  for (const part of parts) {
+    const colonIdx = part.indexOf(':');
+    if (colonIdx <= 0) continue;
+    const key = part.slice(0, colonIdx);
+    const value = part.slice(colonIdx + 1);
+    if (key === 'type' || key === 'msg') {
+      result[key] = value;
+    }
+  }
+  return result;
+}
+
 export function buildEnvelope(event, quoted = null) {
   const message = event?.message || {};
   const waId = String(message.from || '');

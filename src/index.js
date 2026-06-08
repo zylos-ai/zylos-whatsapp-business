@@ -15,6 +15,8 @@ import {
 } from './lib/config.js';
 import { createDeduper, startDedupPruneTimer } from './lib/dedup.js';
 import { createHistoryStore } from './lib/history.js';
+import { createInternalToken } from './lib/internal-token.js';
+import { createWindowStore } from './lib/window.js';
 import { createApp } from './routes.js';
 import http from 'node:http';
 
@@ -76,7 +78,11 @@ async function main() {
   const history = createHistoryStore();
   const replayedHistory = history.replay();
   console.log(`${LOG} Replayed ${replayedHistory} history entries.`);
-  const app = createApp({ deduper, history });
+  const windowState = createWindowStore();
+  const replayedWindowEntries = windowState.load();
+  console.log(`${LOG} Loaded ${replayedWindowEntries} active window entries.`);
+  const internalToken = createInternalToken();
+  const app = createApp({ deduper, history, windowState, internalToken });
   httpServer = http.createServer(app);
 
   await startServerWithRetry(config.port);
