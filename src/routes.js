@@ -1,10 +1,13 @@
 import express from 'express';
 import { getConfig, getCredentials, isAllowed } from './lib/config.js';
 import { sendToC4 } from './lib/c4.js';
-import { buildEndpoint, buildEnvelope } from './lib/format.js';
+import { sendTemplate, sendText } from './lib/cloud-api.js';
+import { buildEndpoint, buildEnvelope, parseEndpoint } from './lib/format.js';
+import { verifyInternalToken } from './lib/internal-token.js';
 import { verifyHubToken, verifySignature } from './lib/signature.js';
 
 const LOG = '[whatsapp-business]';
+const OUTSIDE_WINDOW_ERROR = 'outside_24h_window: free-form not allowed; send an approved template or wait for the user to message first';
 
 function asArray(value) {
   return Array.isArray(value) ? value : [];
@@ -23,6 +26,12 @@ function contactNameByWaId(contacts = []) {
 
 function ownPhoneNumber(credentials) {
   return String(credentials.phone_number_id || '');
+}
+
+function webhookTimestampToMs(timestamp) {
+  const numeric = Number(timestamp);
+  if (!Number.isFinite(numeric) || numeric <= 0) return Date.now();
+  return numeric < 1e12 ? numeric * 1000 : numeric;
 }
 
 export function extractWebhookMessages(body, credentials, deduper) {
@@ -63,6 +72,7 @@ export function extractWebhookMessages(body, credentials, deduper) {
 
 export async function handleInboundMessage(event, {
   history,
+  windowState = null,
   getConfigFn = getConfig,
   isAllowedFn = isAllowed,
   sendToC4Fn = sendToC4
@@ -76,6 +86,8 @@ export async function handleInboundMessage(event, {
   const waId = String(message.from || '');
   const profileName = event?.contactName || waId;
   const type = String(message.type || 'unknown');
+
+  windowState?.recordInbound?.(waId, webhookTimestampToMs(message.timestamp));
 
   if (type !== 'text') {
     console.log(`${LOG} Skipping unsupported inbound message type=${type} id=${wamid}`);
@@ -107,12 +119,125 @@ export async function handleInboundMessage(event, {
   });
 }
 
+function jsonError(res, status, message, code) {
+  const error = { message };
+  if (code !== undefined) error.code = code;
+  return res.status(status).json({ ok: false, error });
+}
+
+function templateComponentsFromParams(params) {
+  if (!params) return [];
+  const values = Array.isArray(params)
+    ? params
+    : Object.entries(params)
+      .sort(([a], [b]) => Number(a) - Number(b))
+      .map(([, value]) => value);
+  const parameters = values.map(value => ({
+    type: 'text',
+    text: String(value)
+  }));
+  return parameters.length > 0 ? [{ type: 'body', parameters }] : [];
+}
+
+function hasOwn(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj || {}, key);
+}
+
+async function handleInternalSend(req, res, {
+  getConfigFn,
+  getCredentialsFn,
+  history,
+  windowState,
+  sendTextFn,
+  sendTemplateFn
+}) {
+  const body = req.body || {};
+  const hasText = hasOwn(body, 'text');
+  const hasTemplate = hasOwn(body, 'template');
+
+  if (!body.endpoint) {
+    return jsonError(res, 400, 'missing endpoint');
+  }
+  if ((hasText && hasTemplate) || (!hasText && !hasTemplate)) {
+    return jsonError(res, 400, 'exactly one of text or template is required');
+  }
+
+  const parsedEndpoint = parseEndpoint(body.endpoint);
+  if (!parsedEndpoint.waId || parsedEndpoint.type !== 'dm') {
+    return jsonError(res, 400, 'invalid endpoint');
+  }
+
+  const cfg = getConfigFn();
+  const credentials = getCredentialsFn();
+  const replyToWamid = body.replyToWamid ?? parsedEndpoint.msg;
+
+  try {
+    if (hasTemplate) {
+      const template = body.template || {};
+      if (!template.name || !template.lang) {
+        return jsonError(res, 400, 'template name and lang are required');
+      }
+      const textForHistory = `[template:${template.name}:${template.lang}]`;
+      const wamid = await sendTemplateFn(
+        parsedEndpoint.waId,
+        template.name,
+        template.lang,
+        templateComponentsFromParams(template.params),
+        { credentials }
+      );
+      history?.recordOutgoing?.({ wamid, wa_id: parsedEndpoint.waId, text: textForHistory });
+      return res.json({ ok: true, wamid });
+    }
+
+    const text = String(body.text ?? '');
+    if (!text) {
+      return jsonError(res, 400, 'text is required');
+    }
+
+    if (windowState?.isWithinWindow?.(parsedEndpoint.waId)) {
+      const wamid = await sendTextFn(parsedEndpoint.waId, text, {
+        replyToWamid,
+        credentials
+      });
+      history?.recordOutgoing?.({ wamid, wa_id: parsedEndpoint.waId, text });
+      return res.json({ ok: true, wamid });
+    }
+
+    const defaultTemplate = String(cfg.window?.defaultTemplate || '');
+    if (!defaultTemplate) {
+      return jsonError(res, 400, OUTSIDE_WINDOW_ERROR);
+    }
+
+    const defaultTemplateLang = String(cfg.window?.defaultTemplateLang || 'en_US');
+    console.log(`${LOG} Outside 24h window for ${parsedEndpoint.waId}; sending default template ${defaultTemplate}`);
+    const wamid = await sendTemplateFn(
+      parsedEndpoint.waId,
+      defaultTemplate,
+      defaultTemplateLang,
+      [],
+      { credentials }
+    );
+    history?.recordOutgoing?.({
+      wamid,
+      wa_id: parsedEndpoint.waId,
+      text: `[template:${defaultTemplate}:${defaultTemplateLang}]`
+    });
+    return res.json({ ok: true, wamid, usedTemplate: true });
+  } catch (err) {
+    return jsonError(res, 502, err.message || 'send failed', err.code);
+  }
+}
+
 export function registerRoutes(app, {
   deduper,
   getCredentialsFn = getCredentials,
   getConfigFn = getConfig,
   history = null,
+  windowState = null,
+  internalToken = '',
   sendToC4Fn = sendToC4,
+  sendTextFn = sendText,
+  sendTemplateFn = sendTemplate,
   isAllowedFn = isAllowed,
   handleMessage = null
 } = {}) {
@@ -121,13 +246,36 @@ export function registerRoutes(app, {
   }
   const messageHandler = handleMessage || ((event) => handleInboundMessage(event, {
     history,
+    windowState,
     getConfigFn,
     isAllowedFn,
     sendToC4Fn
   }));
 
+  app.use('/internal', (req, res, next) => {
+    const provided = req.get('x-internal-token');
+    if (!verifyInternalToken(provided, internalToken)) {
+      return res.status(403).json({ ok: false, error: { message: 'unauthorized' } });
+    }
+    next();
+  });
+
+  app.post('/internal/send', express.json({ limit: '128kb' }), (req, res) => {
+    handleInternalSend(req, res, {
+      getConfigFn,
+      getCredentialsFn,
+      history,
+      windowState,
+      sendTextFn,
+      sendTemplateFn
+    }).catch(err => {
+      jsonError(res, 500, err.message || 'send failed', err.code);
+    });
+  });
+
   app.get('/health', (_req, res) => {
     const credentials = getCredentialsFn();
+    const cfg = getConfigFn();
     const hasCredentials = Boolean(
       credentials.phone_number_id &&
       credentials.access_token &&
@@ -137,7 +285,8 @@ export function registerRoutes(app, {
     res.json({
       ok: true,
       hasCredentials,
-      phone_number_id: Boolean(credentials.phone_number_id)
+      phone_number_id: Boolean(credentials.phone_number_id),
+      windowTracking: Boolean(cfg.window?.track)
     });
   });
 

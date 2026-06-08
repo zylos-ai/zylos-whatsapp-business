@@ -228,7 +228,8 @@ describe('webhook routes', () => {
     expect(res.body).toEqual({
       ok: true,
       hasCredentials: true,
-      phone_number_id: true
+      phone_number_id: true,
+      windowTracking: true
     });
   });
 
@@ -345,5 +346,212 @@ describe('webhook routes', () => {
 
     await flushAsyncProcessing();
     expect(sent).toEqual([]);
+  });
+
+  it('records inbound window state before forwarding', async () => {
+    const windowRecords = [];
+    const history = {
+      recordInbound() {},
+      getByWamid() {
+        return null;
+      }
+    };
+    const c4App = createApp({
+      deduper: createDeduper(),
+      getCredentialsFn: () => credentials,
+      getConfigFn: () => ({ dmPolicy: 'open', owner: { bound: true, wa_id: 'owner', name: 'Owner' } }),
+      history,
+      windowState: {
+        recordInbound(waId, ts) {
+          windowRecords.push({ waId, ts });
+        }
+      },
+      isAllowedFn: () => ({ allowed: true, policy: 'open', reason: 'open' }),
+      sendToC4Fn: () => {}
+    });
+    const raw = JSON.stringify(payload({ id: 'wamid.window' }));
+
+    await request(c4App)
+      .post('/webhook')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', sign(raw))
+      .send(raw)
+      .expect(200);
+
+    await flushAsyncProcessing();
+    expect(windowRecords).toEqual([{ waId: '15551234567', ts: 1780900000000 }]);
+  });
+
+  it('guards /internal/send with the internal token', async () => {
+    const c4App = createApp({
+      deduper: createDeduper(),
+      getCredentialsFn: () => credentials,
+      internalToken: 'internal-token'
+    });
+
+    await request(c4App)
+      .post('/internal/send')
+      .send({ endpoint: '1555|type:dm|msg:wamid.in', text: 'hello' })
+      .expect(403, {
+        ok: false,
+        error: { message: 'unauthorized' }
+      });
+  });
+
+  it('sends free-form text inside the 24h window and records outgoing history', async () => {
+    const sent = [];
+    const outgoing = [];
+    const c4App = createApp({
+      deduper: createDeduper(),
+      getCredentialsFn: () => credentials,
+      getConfigFn: () => ({ window: { defaultTemplate: '', defaultTemplateLang: 'en_US' } }),
+      internalToken: 'internal-token',
+      windowState: { isWithinWindow: () => true },
+      history: {
+        recordOutgoing(entry) {
+          outgoing.push(entry);
+        }
+      },
+      sendTextFn: async (to, text, options) => {
+        sent.push({ to, text, options });
+        return 'wamid.text';
+      }
+    });
+
+    await request(c4App)
+      .post('/internal/send')
+      .set('X-Internal-Token', 'internal-token')
+      .send({ endpoint: '1555|type:dm|msg:wamid.in', text: 'hello' })
+      .expect(200, { ok: true, wamid: 'wamid.text' });
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      to: '1555',
+      text: 'hello',
+      options: {
+        replyToWamid: 'wamid.in',
+        credentials
+      }
+    });
+    expect(outgoing).toEqual([{ wamid: 'wamid.text', wa_id: '1555', text: 'hello' }]);
+  });
+
+  it('falls back to the configured template outside the 24h window', async () => {
+    const templates = [];
+    const outgoing = [];
+    const c4App = createApp({
+      deduper: createDeduper(),
+      getCredentialsFn: () => credentials,
+      getConfigFn: () => ({ window: { defaultTemplate: 'default_followup', defaultTemplateLang: 'en_US' } }),
+      internalToken: 'internal-token',
+      windowState: { isWithinWindow: () => false },
+      history: {
+        recordOutgoing(entry) {
+          outgoing.push(entry);
+        }
+      },
+      sendTemplateFn: async (to, name, lang, components, options) => {
+        templates.push({ to, name, lang, components, options });
+        return 'wamid.template';
+      }
+    });
+
+    await request(c4App)
+      .post('/internal/send')
+      .set('X-Internal-Token', 'internal-token')
+      .send({ endpoint: '1555|type:dm|msg:wamid.in', text: 'hello' })
+      .expect(200, { ok: true, wamid: 'wamid.template', usedTemplate: true });
+
+    expect(templates).toEqual([{
+      to: '1555',
+      name: 'default_followup',
+      lang: 'en_US',
+      components: [],
+      options: { credentials }
+    }]);
+    expect(outgoing).toEqual([{
+      wamid: 'wamid.template',
+      wa_id: '1555',
+      text: '[template:default_followup:en_US]'
+    }]);
+  });
+
+  it('fails deterministically outside the 24h window with no default template', async () => {
+    let called = false;
+    const c4App = createApp({
+      deduper: createDeduper(),
+      getCredentialsFn: () => credentials,
+      getConfigFn: () => ({ window: { defaultTemplate: '', defaultTemplateLang: 'en_US' } }),
+      internalToken: 'internal-token',
+      windowState: { isWithinWindow: () => false },
+      sendTextFn: async () => {
+        called = true;
+      },
+      sendTemplateFn: async () => {
+        called = true;
+      }
+    });
+
+    const res = await request(c4App)
+      .post('/internal/send')
+      .set('X-Internal-Token', 'internal-token')
+      .send({ endpoint: '1555|type:dm|msg:wamid.in', text: 'hello' })
+      .expect(400);
+
+    expect(res.body).toEqual({
+      ok: false,
+      error: {
+        message: 'outside_24h_window: free-form not allowed; send an approved template or wait for the user to message first'
+      }
+    });
+    expect(called).toBe(false);
+  });
+
+  it('allows explicit templates regardless of the 24h window', async () => {
+    const templates = [];
+    const outgoing = [];
+    const c4App = createApp({
+      deduper: createDeduper(),
+      getCredentialsFn: () => credentials,
+      getConfigFn: () => ({ window: { defaultTemplate: '', defaultTemplateLang: 'en_US' } }),
+      internalToken: 'internal-token',
+      windowState: { isWithinWindow: () => false },
+      history: {
+        recordOutgoing(entry) {
+          outgoing.push(entry);
+        }
+      },
+      sendTemplateFn: async (to, name, lang, components) => {
+        templates.push({ to, name, lang, components });
+        return 'wamid.explicit';
+      }
+    });
+
+    await request(c4App)
+      .post('/internal/send')
+      .set('X-Internal-Token', 'internal-token')
+      .send({
+        endpoint: '1555|type:dm|msg:wamid.in',
+        template: {
+          name: 'hello_world',
+          lang: 'en_US',
+          params: { 2: 'second', 1: 'first' }
+        }
+      })
+      .expect(200, { ok: true, wamid: 'wamid.explicit' });
+
+    expect(templates).toEqual([{
+      to: '1555',
+      name: 'hello_world',
+      lang: 'en_US',
+      components: [{
+        type: 'body',
+        parameters: [
+          { type: 'text', text: 'first' },
+          { type: 'text', text: 'second' }
+        ]
+      }]
+    }]);
+    expect(outgoing).toEqual([{ wamid: 'wamid.explicit', wa_id: '1555', text: '[template:hello_world:en_US]' }]);
   });
 });

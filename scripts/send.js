@@ -1,70 +1,147 @@
 #!/usr/bin/env node
 /**
- * C4 Communication Bridge Interface for zylos-whatsapp-business
- *
- * This file provides the standard interface for Claude to send messages
- * through this communication component.
+ * C4 Communication Bridge Interface for zylos-whatsapp-business.
  *
  * Usage:
- *   node scripts/send.js <endpoint_id> "message text"
- *   node scripts/send.js <endpoint_id> "[MEDIA:image]/path/to/image.png"
- *   node scripts/send.js <endpoint_id> "[MEDIA:file]/path/to/document.pdf"
- *
- * Exit codes:
- *   0 - Success
- *   1 - Error (message printed to stderr)
+ *   node scripts/send.js <endpoint> < message.txt
  */
 
-// Parse arguments
-const args = process.argv.slice(2);
-if (args.length < 2) {
-  console.error('Usage: send.js <endpoint_id> <message>');
-  console.error('       send.js <endpoint_id> "[MEDIA:image]/path/to/image.png"');
-  console.error('       send.js <endpoint_id> "[MEDIA:file]/path/to/file.pdf"');
-  process.exit(1);
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DATA_DIR, getConfig } from '../src/lib/config.js';
+import { parseEndpoint } from '../src/lib/format.js';
+
+export const MAX_TEXT_CHARS = 4096;
+
+function usage() {
+  console.error('Usage: send.js <endpoint> < message');
 }
 
-const endpointId = args[0];
-const message = args.slice(1).join(' ');
+export function splitText(text, maxChars = MAX_TEXT_CHARS) {
+  const input = String(text ?? '');
+  if (input.length <= maxChars) return [input];
+  const chunks = [];
+  for (let offset = 0; offset < input.length; offset += maxChars) {
+    chunks.push(input.slice(offset, offset + maxChars));
+  }
+  return chunks;
+}
 
-// Parse media prefix
-const mediaMatch = message.match(/^\[MEDIA:(\w+)\](.+)$/);
+export function parseTemplateMarker(content) {
+  const match = String(content ?? '').match(/^\[TEMPLATE:([^:\]]+):([^\]]+)\]\s*(.*)$/s);
+  if (!match) return null;
+  const [, name, lang, rawParams] = match;
+  let params = undefined;
+  if (rawParams.trim()) {
+    params = JSON.parse(rawParams.trim());
+  }
+  return { name, lang, params };
+}
 
-async function send() {
+export function readInternalToken(filePath = path.join(DATA_DIR, '.internal-token')) {
   try {
-    if (mediaMatch) {
-      const [, mediaType, mediaPath] = mediaMatch;
-      await sendMedia(endpointId, mediaType, mediaPath);
-    } else {
-      await sendText(endpointId, message);
-    }
-    process.exit(0);
-  } catch (err) {
-    console.error(`Error: ${err.message}`);
-    process.exit(1);
+    return fs.readFileSync(filePath, 'utf8').trim();
+  } catch {
+    return '';
   }
 }
 
-/**
- * Send a text message
- */
-async function sendText(endpoint, text) {
-  // TODO: Implement text sending logic
-  // Example:
-  // const response = await fetch(`https://api.example.com/send`, {
-  //   method: 'POST',
-  //   headers: { 'Content-Type': 'application/json' },
-  //   body: JSON.stringify({ chat_id: endpoint, text }),
-  // });
-  throw new Error('sendText not implemented');
+export function readStdin(stdin = process.stdin) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    stdin.setEncoding('utf8');
+    stdin.on('data', chunk => {
+      data += chunk;
+    });
+    stdin.on('error', reject);
+    stdin.on('end', () => resolve(data));
+  });
 }
 
-/**
- * Send media (image, file, video, etc.)
- */
-async function sendMedia(endpoint, type, filePath) {
-  // TODO: Implement media sending logic
-  throw new Error('sendMedia not implemented');
+async function postInternalSend(endpoint, payload, {
+  config = getConfig(),
+  internalToken = readInternalToken(),
+  fetchImpl = fetch
+} = {}) {
+  if (!internalToken) {
+    throw new Error('Internal token not found. Is the whatsapp-business service running?');
+  }
+
+  const response = await fetchImpl(`http://127.0.0.1:${config.port || 3987}/internal/send`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Internal-Token': internalToken
+    },
+    body: JSON.stringify({
+      endpoint,
+      ...payload
+    }),
+    signal: AbortSignal.timeout(15000)
+  });
+
+  let result = null;
+  try {
+    result = await response.json();
+  } catch {
+    result = null;
+  }
+
+  if (!response.ok || result?.ok === false) {
+    throw new Error(result?.error?.message || `HTTP ${response.status}`);
+  }
+  return result;
 }
 
-send();
+export async function sendContent(endpoint, content, {
+  config = getConfig(),
+  internalToken = readInternalToken(),
+  fetchImpl = fetch
+} = {}) {
+  const message = String(content ?? '');
+  if (message.trim() === '[SKIP]') return [];
+
+  if (!config.enabled) {
+    throw new Error('whatsapp-business is disabled in config');
+  }
+
+  const template = parseTemplateMarker(message);
+  if (template) {
+    return [await postInternalSend(endpoint, { template }, { config, internalToken, fetchImpl })];
+  }
+
+  const parsedEndpoint = parseEndpoint(endpoint);
+  const chunks = splitText(message);
+  const results = [];
+  for (let i = 0; i < chunks.length; i += 1) {
+    const payload = { text: chunks[i] };
+    if (i === 0 && parsedEndpoint.msg) {
+      payload.replyToWamid = parsedEndpoint.msg;
+    }
+    results.push(await postInternalSend(endpoint, payload, { config, internalToken, fetchImpl }));
+  }
+  return results;
+}
+
+export async function main(argv = process.argv.slice(2), stdin = process.stdin, deps = {}) {
+  if (argv.length < 1) {
+    usage();
+    return 1;
+  }
+
+  const endpoint = argv[0];
+  const content = await readStdin(stdin);
+  try {
+    await sendContent(endpoint, content, deps);
+    return 0;
+  } catch (err) {
+    console.error(`Error: ${err.message}`);
+    return 1;
+  }
+}
+
+const thisFile = fileURLToPath(import.meta.url);
+if (process.argv[1] && path.resolve(process.argv[1]) === thisFile) {
+  main().then(code => process.exit(code));
+}
