@@ -27,6 +27,7 @@ export const DEFAULT_CONFIG = {
   },
   dmPolicy: 'owner',
   dmAllowFrom: [],
+  markReadOnInbound: true,
   dmWelcomeMessage: '',
   dmDisabledMessage: "Sorry, I'm not available for messages right now.",
   window: {
@@ -76,6 +77,7 @@ export function mergeConfigWithDefaults(parsed = {}) {
     ? Math.max(0, Number(merged.debounceMs))
     : DEFAULT_CONFIG.debounceMs;
   merged.dmAllowFrom = Array.isArray(merged.dmAllowFrom) ? merged.dmAllowFrom.map(String) : [];
+  merged.markReadOnInbound = merged.markReadOnInbound !== false;
   merged.owner = {
     ...DEFAULT_CONFIG.owner,
     ...(isPlainObject(merged.owner) ? merged.owner : {})

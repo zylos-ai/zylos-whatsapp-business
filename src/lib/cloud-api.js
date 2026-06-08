@@ -214,3 +214,41 @@ export function sendMedia(to, kind, mediaId, {
   };
   return sendMessage(payload, { credentials, fetchImpl });
 }
+
+export async function markRead(messageId, {
+  credentials,
+  fetchImpl = fetch
+} = {}) {
+  const payload = {
+    messaging_product: 'whatsapp',
+    status: 'read',
+    message_id: String(messageId)
+  };
+  const accessToken = requireCredential(credentials, 'access_token');
+  const response = await fetchImpl(graphUrl(credentials), {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(30000)
+  });
+  await parseJsonResponse(response, accessToken);
+  return true;
+}
+
+export async function probePhoneNumber({
+  credentials,
+  fetchImpl = fetch
+} = {}) {
+  const accessToken = requireCredential(credentials, 'access_token');
+  const phoneNumberId = requireCredential(credentials, 'phone_number_id');
+  const response = await fetchImpl(graphVersionUrl(credentials, phoneNumberId), {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${accessToken}` },
+    signal: AbortSignal.timeout(30000)
+  });
+  await parseJsonResponse(response, accessToken);
+  return true;
+}

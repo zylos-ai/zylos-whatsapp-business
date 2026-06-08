@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   downloadMedia,
   getMediaUrl,
+  markRead,
+  probePhoneNumber,
   sendMedia,
   sendTemplate,
   sendText,
@@ -191,5 +193,49 @@ describe('cloud-api', () => {
       credentials,
       fetchImpl: async () => jsonResponse({ messages: [{ id: 'wamid.media' }] })
     })).toThrow('invalid_media_kind');
+  });
+
+  it('marks inbound messages as read with the Cloud API status payload', async () => {
+    const calls = [];
+    const fetchImpl = async (url, options) => {
+      calls.push({ url, options, body: JSON.parse(options.body) });
+      return jsonResponse({ success: true });
+    };
+
+    await expect(markRead('wamid.in', { credentials, fetchImpl })).resolves.toBe(true);
+
+    expect(calls[0].url).toBe('https://graph.facebook.com/v21.0/phone-1/messages');
+    expect(calls[0].options.method).toBe('POST');
+    expect(calls[0].options.headers).toMatchObject({
+      Authorization: 'Bearer access-token',
+      'Content-Type': 'application/json'
+    });
+    expect(calls[0].body).toEqual({
+      messaging_product: 'whatsapp',
+      status: 'read',
+      message_id: 'wamid.in'
+    });
+  });
+
+  it('probes the configured phone number and sanitizes Graph token failures', async () => {
+    const calls = [];
+    const okFetch = async (url, options) => {
+      calls.push({ url, options });
+      return jsonResponse({ id: 'phone-1' });
+    };
+
+    await expect(probePhoneNumber({ credentials, fetchImpl: okFetch })).resolves.toBe(true);
+    expect(calls[0].url).toBe('https://graph.facebook.com/v21.0/phone-1');
+    expect(calls[0].options.headers.Authorization).toBe('Bearer access-token');
+
+    await expect(probePhoneNumber({
+      credentials,
+      fetchImpl: async () => jsonResponse({
+        error: { message: 'bad token access-token', code: 190 }
+      }, { ok: false, status: 401 })
+    })).rejects.toMatchObject({
+      message: 'bad token [redacted]',
+      code: 190
+    });
   });
 });
