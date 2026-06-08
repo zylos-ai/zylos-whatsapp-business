@@ -1,5 +1,7 @@
 import express from 'express';
-import { getCredentials } from './lib/config.js';
+import { getConfig, getCredentials, isAllowed } from './lib/config.js';
+import { sendToC4 } from './lib/c4.js';
+import { buildEndpoint, buildEnvelope } from './lib/format.js';
 import { verifyHubToken, verifySignature } from './lib/signature.js';
 
 const LOG = '[whatsapp-business]';
@@ -59,21 +61,70 @@ export function extractWebhookMessages(body, credentials, deduper) {
   return parsed;
 }
 
-export async function defaultHandleMessage(event) {
-  const id = event?.message?.id || '';
-  const from = event?.message?.from || '';
-  const type = event?.message?.type || 'unknown';
-  console.log(`${LOG} Parsed inbound message id=${id} from=${from} type=${type}`);
+export async function handleInboundMessage(event, {
+  history,
+  getConfigFn = getConfig,
+  isAllowedFn = isAllowed,
+  sendToC4Fn = sendToC4
+} = {}) {
+  if (!history) {
+    throw new Error('handleInboundMessage requires history');
+  }
+
+  const message = event?.message || {};
+  const wamid = String(message.id || '');
+  const waId = String(message.from || '');
+  const profileName = event?.contactName || waId;
+  const type = String(message.type || 'unknown');
+
+  if (type !== 'text') {
+    console.log(`${LOG} Skipping unsupported inbound message type=${type} id=${wamid}`);
+    return;
+  }
+
+  const gate = isAllowedFn(waId, profileName, { cfg: getConfigFn() });
+  if (!gate.allowed) {
+    console.log(`${LOG} Dropping DM from non-allowed sender ${waId} (dmPolicy=${gate.policy}, reason=${gate.reason})`);
+    return;
+  }
+
+  const text = String(message.text?.body ?? '');
+  history.recordInbound({
+    wamid,
+    from: waId,
+    text,
+    ts: message.timestamp || new Date().toISOString()
+  });
+
+  const quoted = message.context?.id ? history.getByWamid(message.context.id, waId) : null;
+  const envelope = buildEnvelope(event, quoted);
+  const endpoint = buildEndpoint(waId, wamid);
+
+  sendToC4Fn('whatsapp-business', endpoint, envelope, {
+    onReject: (errMsg) => {
+      console.warn(`${LOG} C4 rejected inbound message id=${wamid}: ${errMsg}`);
+    }
+  });
 }
 
 export function registerRoutes(app, {
   deduper,
   getCredentialsFn = getCredentials,
-  handleMessage = defaultHandleMessage
+  getConfigFn = getConfig,
+  history = null,
+  sendToC4Fn = sendToC4,
+  isAllowedFn = isAllowed,
+  handleMessage = null
 } = {}) {
   if (!deduper) {
     throw new Error('registerRoutes requires a deduper');
   }
+  const messageHandler = handleMessage || ((event) => handleInboundMessage(event, {
+    history,
+    getConfigFn,
+    isAllowedFn,
+    sendToC4Fn
+  }));
 
   app.get('/health', (_req, res) => {
     const credentials = getCredentialsFn();
@@ -131,7 +182,7 @@ export function registerRoutes(app, {
       try {
         const events = extractWebhookMessages(body, credentials, deduper);
         for (const event of events) {
-          await handleMessage(event);
+          await messageHandler(event);
         }
       } catch (err) {
         console.warn(`${LOG} Failed to process webhook after acknowledgement: ${err.message}`);
