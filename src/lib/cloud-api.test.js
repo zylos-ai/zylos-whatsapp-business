@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { sendTemplate, sendText } from './cloud-api.js';
+import {
+  downloadMedia,
+  getMediaUrl,
+  sendMedia,
+  sendTemplate,
+  sendText,
+  uploadMedia
+} from './cloud-api.js';
 
 const credentials = {
   phone_number_id: 'phone-1',
@@ -13,6 +20,16 @@ function jsonResponse(body, { ok = true, status = 200 } = {}) {
     status,
     async json() {
       return body;
+    }
+  };
+}
+
+function bufferResponse(buffer, { ok = true, status = 200 } = {}) {
+  return {
+    ok,
+    status,
+    async arrayBuffer() {
+      return buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
     }
   };
 }
@@ -98,5 +115,81 @@ describe('cloud-api', () => {
       }
     })).rejects.toThrow('missing_access_token');
     expect(called).toBe(false);
+  });
+
+  it('fetches media metadata and downloads from Graph-returned lookaside URLs', async () => {
+    const calls = [];
+    const fetchImpl = async (url, options) => {
+      calls.push({ url, headers: options.headers });
+      if (String(url).includes('/media-1')) {
+        return jsonResponse({
+          url: 'https://lookaside.fbsbx.com/media/file',
+          mime_type: 'image/png',
+          file_size: 3
+        });
+      }
+      return bufferResponse(Buffer.from('abc'));
+    };
+
+    const metadata = await getMediaUrl('media-1', { credentials, fetchImpl });
+    const buffer = await downloadMedia(metadata.url, { credentials, fetchImpl });
+
+    expect(metadata).toEqual({
+      url: 'https://lookaside.fbsbx.com/media/file',
+      mime_type: 'image/png',
+      file_size: 3
+    });
+    expect(buffer.toString('utf8')).toBe('abc');
+    expect(calls[0].url).toBe('https://graph.facebook.com/v21.0/media-1');
+    expect(calls[1].headers.Authorization).toBe('Bearer access-token');
+  });
+
+  it('rejects non-Meta media download hosts', async () => {
+    await expect(downloadMedia('https://example.com/file', {
+      credentials,
+      fetchImpl: async () => bufferResponse(Buffer.from('x'))
+    })).rejects.toThrow('invalid_media_url_host');
+
+    await expect(downloadMedia('https://evilfacebook.com/file', {
+      credentials,
+      fetchImpl: async () => bufferResponse(Buffer.from('x'))
+    })).rejects.toThrow('invalid_media_url_host');
+  });
+
+  it('uploads media with multipart form data and sends image/document media messages', async () => {
+    const calls = [];
+    const fetchImpl = async (url, options) => {
+      calls.push({ url, options, body: options.body });
+      if (String(url).endsWith('/media')) return jsonResponse({ id: 'media-uploaded' });
+      return jsonResponse({ messages: [{ id: 'wamid.media' }] });
+    };
+
+    const mediaId = await uploadMedia(Buffer.from('file'), 'image/png', '../unsafe.png', { credentials, fetchImpl });
+    const wamid = await sendMedia('1555', 'document', mediaId, {
+      filename: 'safe.pdf',
+      replyToWamid: 'wamid.in',
+      credentials,
+      fetchImpl
+    });
+
+    expect(mediaId).toBe('media-uploaded');
+    expect(wamid).toBe('wamid.media');
+    expect(calls[0].url).toBe('https://graph.facebook.com/v21.0/phone-1/media');
+    expect(calls[0].body.get('messaging_product')).toBe('whatsapp');
+    expect(JSON.parse(calls[1].options.body)).toEqual({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: '1555',
+      type: 'document',
+      document: { id: 'media-uploaded', filename: 'safe.pdf' },
+      context: { message_id: 'wamid.in' }
+    });
+  });
+
+  it('rejects invalid outbound media kinds', async () => {
+    expect(() => sendMedia('1555', 'video', 'media-1', {
+      credentials,
+      fetchImpl: async () => jsonResponse({ messages: [{ id: 'wamid.media' }] })
+    })).toThrow('invalid_media_kind');
   });
 });

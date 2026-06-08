@@ -1,6 +1,6 @@
 import { Readable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
-import { main, parseTemplateMarker, sendContent, splitText } from './send.js';
+import { main, parseMediaMarker, parseTemplateMarker, sendContent, splitText } from './send.js';
 
 const config = { enabled: true, port: 3987 };
 const internalToken = 'internal-token';
@@ -92,6 +92,44 @@ describe('scripts/send.js', () => {
         params: { 1: 'Ada' }
       }
     }]);
+  });
+
+  it('parses media markers and sends them to /internal/send-media', async () => {
+    expect(parseMediaMarker('[MEDIA:image]/tmp/a.png')).toEqual({ kind: 'image', path: '/tmp/a.png' });
+    expect(parseMediaMarker('[MEDIA:file] /tmp/report.pdf')).toEqual({ kind: 'document', path: '/tmp/report.pdf' });
+
+    const calls = [];
+    await sendContent('1555|type:dm|msg:wamid.in', '[MEDIA:image] /tmp/a.png', {
+      config,
+      internalToken,
+      fetchImpl: async (url, options) => {
+        calls.push({ url, body: JSON.parse(options.body) });
+        return response({ ok: true, wamid: 'wamid.media' });
+      }
+    });
+
+    expect(calls).toEqual([{
+      url: 'http://127.0.0.1:3987/internal/send-media',
+      body: {
+        endpoint: '1555|type:dm|msg:wamid.in',
+        kind: 'image',
+        path: '/tmp/a.png',
+        replyToWamid: 'wamid.in'
+      }
+    }]);
+  });
+
+  it('surfaces media send failures as main non-zero', async () => {
+    const exitCode = await main(['1555|type:dm|msg:wamid.in'], stdinFrom('[MEDIA:file]/tmp/missing.pdf'), {
+      config,
+      internalToken,
+      fetchImpl: async () => response({
+        ok: false,
+        error: { message: 'media_too_large' }
+      }, { ok: false, status: 400 })
+    });
+
+    expect(exitCode).toBe(1);
   });
 
   it('surfaces internal send failures as main non-zero', async () => {

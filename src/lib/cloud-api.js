@@ -14,6 +14,17 @@ function graphUrl(credentials) {
   return `${GRAPH_BASE}/${encodeURIComponent(graphVersion)}/${encodeURIComponent(phoneNumberId)}/messages`;
 }
 
+function graphVersionUrl(credentials, id) {
+  const graphVersion = requireCredential(credentials, 'graph_version');
+  return `${GRAPH_BASE}/${encodeURIComponent(graphVersion)}/${encodeURIComponent(String(id))}`;
+}
+
+function graphMediaUploadUrl(credentials) {
+  const graphVersion = requireCredential(credentials, 'graph_version');
+  const phoneNumberId = requireCredential(credentials, 'phone_number_id');
+  return `${GRAPH_BASE}/${encodeURIComponent(graphVersion)}/${encodeURIComponent(phoneNumberId)}/media`;
+}
+
 function graphErrorMessage(body, status) {
   const error = body?.error || {};
   return error.message || `Graph API request failed (${status})`;
@@ -85,6 +96,121 @@ export function sendTemplate(to, name, lang, components = [], {
       language: { code: String(lang) },
       components
     }
+  };
+  return sendMessage(payload, { credentials, fetchImpl });
+}
+
+async function parseJsonResponse(response, accessToken) {
+  let body = null;
+  try {
+    body = await response.json();
+  } catch {
+    body = null;
+  }
+
+  if (!response.ok) {
+    const message = graphErrorMessage(body, response.status).replaceAll(accessToken, '[redacted]');
+    const err = new Error(message);
+    if (body?.error?.code !== undefined) err.code = body.error.code;
+    if (body?.error?.type) err.type = body.error.type;
+    throw err;
+  }
+  return body;
+}
+
+export async function getMediaUrl(mediaId, {
+  credentials,
+  fetchImpl = fetch
+} = {}) {
+  const accessToken = requireCredential(credentials, 'access_token');
+  const response = await fetchImpl(graphVersionUrl(credentials, mediaId), {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${accessToken}` },
+    signal: AbortSignal.timeout(30000)
+  });
+  const body = await parseJsonResponse(response, accessToken);
+  if (!body?.url) throw new Error('Graph API media response missing url');
+  return {
+    url: String(body.url),
+    mime_type: String(body.mime_type || ''),
+    file_size: Number(body.file_size || 0)
+  };
+}
+
+function assertMetaMediaUrl(urlValue) {
+  const parsed = new URL(String(urlValue));
+  const host = parsed.hostname.toLowerCase();
+  if (
+    parsed.protocol !== 'https:' ||
+    !(
+      host === 'facebook.com' ||
+      host.endsWith('.facebook.com') ||
+      host === 'fbsbx.com' ||
+      host.endsWith('.fbsbx.com')
+    )
+  ) {
+    throw new Error('invalid_media_url_host');
+  }
+}
+
+export async function downloadMedia(url, {
+  credentials,
+  fetchImpl = fetch
+} = {}) {
+  const accessToken = requireCredential(credentials, 'access_token');
+  assertMetaMediaUrl(url);
+  const response = await fetchImpl(String(url), {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${accessToken}` },
+    signal: AbortSignal.timeout(30000)
+  });
+  if (!response.ok) {
+    throw new Error(`Media download failed (${response.status})`);
+  }
+  return Buffer.from(await response.arrayBuffer());
+}
+
+export async function uploadMedia(buffer, mimeType, filename, {
+  credentials,
+  fetchImpl = fetch
+} = {}) {
+  const accessToken = requireCredential(credentials, 'access_token');
+  const form = new FormData();
+  form.set('messaging_product', 'whatsapp');
+  form.set('file', new Blob([buffer], { type: String(mimeType || 'application/octet-stream') }), String(filename || 'file.bin'));
+
+  const response = await fetchImpl(graphMediaUploadUrl(credentials), {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}` },
+    body: form,
+    signal: AbortSignal.timeout(30000)
+  });
+  const body = await parseJsonResponse(response, accessToken);
+  if (!body?.id) throw new Error('Graph API upload response missing media id');
+  return String(body.id);
+}
+
+export function sendMedia(to, kind, mediaId, {
+  filename,
+  replyToWamid,
+  credentials,
+  fetchImpl = fetch
+} = {}) {
+  const normalizedKind = String(kind);
+  if (normalizedKind !== 'image' && normalizedKind !== 'document') {
+    throw new Error('invalid_media_kind');
+  }
+  const mediaKey = normalizedKind;
+  const mediaPayload = mediaKey === 'document'
+    ? { id: String(mediaId), filename: String(filename || 'document') }
+    : { id: String(mediaId) };
+  const payload = {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to: String(to),
+    type: mediaKey,
+    [mediaKey]: mediaPayload,
+    ...(replyToWamid ? { context: { message_id: String(replyToWamid) } } : {})
   };
   return sendMessage(payload, { credentials, fetchImpl });
 }
