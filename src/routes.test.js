@@ -351,6 +351,8 @@ describe('webhook routes', () => {
 
     expect(res.body).toEqual({
       ok: true,
+      service: 'whatsapp-business',
+      version: '0.1.0',
       hasCredentials: true,
       phone_number_id: true,
       windowTracking: true
@@ -408,6 +410,115 @@ describe('webhook routes', () => {
     expect(sent[0].content).not.toContain('reply via:');
   });
 
+  it('marks allowed inbound messages as read without blocking forwarding', async () => {
+    const sent = [];
+    const reads = [];
+    const history = {
+      recordInbound() {},
+      getByWamid() {
+        return null;
+      }
+    };
+    const c7App = createApp({
+      deduper: createDeduper(),
+      getCredentialsFn: () => credentials,
+      getConfigFn: () => ({
+        markReadOnInbound: true,
+        dmPolicy: 'open',
+        owner: { bound: true, wa_id: 'owner', name: 'Owner' }
+      }),
+      history,
+      isAllowedFn: () => ({ allowed: true, policy: 'open', reason: 'open' }),
+      markReadFn: (messageId, options) => {
+        reads.push({ messageId, options });
+        return Promise.resolve(true);
+      },
+      sendToC4Fn: (channel, endpoint, content) => sent.push({ channel, endpoint, content })
+    });
+    const raw = JSON.stringify(payload({ id: 'wamid.read' }));
+
+    await request(c7App)
+      .post('/webhook')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', sign(raw))
+      .send(raw)
+      .expect(200);
+
+    await flushAsyncProcessing();
+    expect(sent).toHaveLength(1);
+    expect(reads).toEqual([{ messageId: 'wamid.read', options: { credentials } }]);
+  });
+
+  it('does not mark inbound messages as read when the config gate is off', async () => {
+    const reads = [];
+    const history = {
+      recordInbound() {},
+      getByWamid() {
+        return null;
+      }
+    };
+    const c7App = createApp({
+      deduper: createDeduper(),
+      getCredentialsFn: () => credentials,
+      getConfigFn: () => ({
+        markReadOnInbound: false,
+        dmPolicy: 'open',
+        owner: { bound: true, wa_id: 'owner', name: 'Owner' }
+      }),
+      history,
+      isAllowedFn: () => ({ allowed: true, policy: 'open', reason: 'open' }),
+      markReadFn: (messageId) => reads.push(messageId),
+      sendToC4Fn: () => {}
+    });
+    const raw = JSON.stringify(payload({ id: 'wamid.unread' }));
+
+    await request(c7App)
+      .post('/webhook')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', sign(raw))
+      .send(raw)
+      .expect(200);
+
+    await flushAsyncProcessing();
+    expect(reads).toEqual([]);
+  });
+
+  it('logs mark-read failures without blocking forwarding', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const sent = [];
+    const history = {
+      recordInbound() {},
+      getByWamid() {
+        return null;
+      }
+    };
+    const c7App = createApp({
+      deduper: createDeduper(),
+      getCredentialsFn: () => credentials,
+      getConfigFn: () => ({
+        markReadOnInbound: true,
+        dmPolicy: 'open',
+        owner: { bound: true, wa_id: 'owner', name: 'Owner' }
+      }),
+      history,
+      isAllowedFn: () => ({ allowed: true, policy: 'open', reason: 'open' }),
+      markReadFn: () => Promise.reject(new Error('read failed')),
+      sendToC4Fn: (channel, endpoint, content) => sent.push({ channel, endpoint, content })
+    });
+    const raw = JSON.stringify(payload({ id: 'wamid.readfail' }));
+
+    await request(c7App)
+      .post('/webhook')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', sign(raw))
+      .send(raw)
+      .expect(200);
+
+    await flushAsyncProcessing();
+    expect(sent).toHaveLength(1);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('Failed to mark inbound message read id=wamid.readfail'));
+  });
+
   it('default handler drops blocked DMs without recording or forwarding', async () => {
     const sent = [];
     const records = [];
@@ -439,6 +550,44 @@ describe('webhook routes', () => {
     await flushAsyncProcessing();
     expect(records).toEqual([]);
     expect(sent).toEqual([]);
+  });
+
+  it('does not mark blocked inbound messages as read', async () => {
+    const reads = [];
+    const history = {
+      recordInbound() {
+        throw new Error('should not record');
+      },
+      getByWamid() {
+        return null;
+      }
+    };
+    const c7App = createApp({
+      deduper: createDeduper(),
+      getCredentialsFn: () => credentials,
+      getConfigFn: () => ({
+        markReadOnInbound: true,
+        dmPolicy: 'owner',
+        owner: { bound: true, wa_id: 'owner', name: 'Owner' }
+      }),
+      history,
+      isAllowedFn: () => ({ allowed: false, policy: 'owner', reason: 'blocked' }),
+      markReadFn: (messageId) => reads.push(messageId),
+      sendToC4Fn: () => {
+        throw new Error('should not forward');
+      }
+    });
+    const raw = JSON.stringify(payload({ id: 'wamid.blocked-read' }));
+
+    await request(c7App)
+      .post('/webhook')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', sign(raw))
+      .send(raw)
+      .expect(200);
+
+    await flushAsyncProcessing();
+    expect(reads).toEqual([]);
   });
 
   it('default handler skips unsupported non-text messages in C5', async () => {

@@ -4,6 +4,7 @@ import { sendToC4 } from './lib/c4.js';
 import {
   downloadMedia,
   getMediaUrl,
+  markRead,
   sendMedia,
   sendTemplate,
   sendText,
@@ -16,6 +17,7 @@ import {
   outboundMediaFile,
   saveInboundMedia
 } from './lib/media.js';
+import { SERVICE_NAME, VERSION } from './lib/meta.js';
 import { verifyHubToken, verifySignature } from './lib/signature.js';
 
 const LOG = '[whatsapp-business]';
@@ -155,6 +157,19 @@ export function logWebhookStatus(status) {
   console.info(`${LOG} Delivery receipt ${status.status} ${base}`);
 }
 
+function scheduleMarkRead(wamid, {
+  enabled,
+  getCredentialsFn,
+  markReadFn
+}) {
+  if (!enabled || !wamid) return;
+  Promise.resolve()
+    .then(() => markReadFn(wamid, { credentials: getCredentialsFn() }))
+    .catch(err => {
+      console.warn(`${LOG} Failed to mark inbound message read id=${wamid}: ${err.message}`);
+    });
+}
+
 export async function handleInboundMessage(event, {
   history,
   windowState = null,
@@ -164,7 +179,8 @@ export async function handleInboundMessage(event, {
   sendToC4Fn = sendToC4,
   getMediaUrlFn = getMediaUrl,
   downloadMediaFn = downloadMedia,
-  saveInboundMediaFn = saveInboundMedia
+  saveInboundMediaFn = saveInboundMedia,
+  markReadFn = markRead
 } = {}) {
   if (!history) {
     throw new Error('handleInboundMessage requires history');
@@ -178,11 +194,17 @@ export async function handleInboundMessage(event, {
 
   windowState?.recordInbound?.(waId, webhookTimestampToMs(message.timestamp));
 
-  const gate = isAllowedFn(waId, profileName, { cfg: getConfigFn() });
+  const cfg = getConfigFn();
+  const gate = isAllowedFn(waId, profileName, { cfg });
   if (!gate.allowed) {
     console.log(`${LOG} Dropping DM from non-allowed sender ${waId} (dmPolicy=${gate.policy}, reason=${gate.reason})`);
     return;
   }
+  scheduleMarkRead(wamid, {
+    enabled: cfg.markReadOnInbound === true,
+    getCredentialsFn,
+    markReadFn
+  });
 
   if (SKIP_MEDIA_TYPES.has(type)) {
     console.log(`${LOG} Skipping unsupported inbound message type=${type} id=${wamid}`);
@@ -427,6 +449,7 @@ export function registerRoutes(app, {
   saveInboundMediaFn = saveInboundMedia,
   uploadMediaFn = uploadMedia,
   sendMediaFn = sendMedia,
+  markReadFn = markRead,
   isAllowedFn = isAllowed,
   handleMessage = null
 } = {}) {
@@ -442,7 +465,8 @@ export function registerRoutes(app, {
     sendToC4Fn,
     getMediaUrlFn,
     downloadMediaFn,
-    saveInboundMediaFn
+    saveInboundMediaFn,
+    markReadFn
   }));
 
   app.use('/internal', (req, res, next) => {
@@ -488,6 +512,8 @@ export function registerRoutes(app, {
     );
     res.json({
       ok: true,
+      service: SERVICE_NAME,
+      version: VERSION,
       hasCredentials,
       phone_number_id: Boolean(credentials.phone_number_id),
       windowTracking: Boolean(cfg.window?.track)

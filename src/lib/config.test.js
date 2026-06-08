@@ -68,11 +68,18 @@ describe('config defaults and credentials', () => {
 
     expect(merged.credentials.phone_number_id).toBe('123');
     expect(merged.credentials.access_token).toBe('');
+    expect(merged.markReadOnInbound).toBe(true);
     expect(merged.window.track).toBe(false);
     expect(merged.window.defaultTemplateLang).toBe('en_US');
     expect(merged.message.context_messages).toBe(10);
     expect(merged).not.toHaveProperty('groupPolicy');
     expect(merged).not.toHaveProperty('groups');
+  });
+
+  it('allows markReadOnInbound to be disabled explicitly', async () => {
+    const { mergeConfigWithDefaults } = await importConfig();
+
+    expect(mergeConfigWithDefaults({ markReadOnInbound: false }).markReadOnInbound).toBe(false);
   });
 
   it('uses process.env as fallback for missing credential values', async () => {
