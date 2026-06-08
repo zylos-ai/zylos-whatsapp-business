@@ -14,6 +14,7 @@ import {
   watchConfig
 } from './lib/config.js';
 import { createDeduper, startDedupPruneTimer } from './lib/dedup.js';
+import { createHistoryStore } from './lib/history.js';
 import { createApp } from './routes.js';
 import http from 'node:http';
 
@@ -72,7 +73,10 @@ async function main() {
 
   const deduper = createDeduper();
   dedupPruneTimer = startDedupPruneTimer(deduper);
-  const app = createApp({ deduper });
+  const history = createHistoryStore();
+  const replayedHistory = history.replay();
+  console.log(`${LOG} Replayed ${replayedHistory} history entries.`);
+  const app = createApp({ deduper, history });
   httpServer = http.createServer(app);
 
   await startServerWithRetry(config.port);

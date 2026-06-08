@@ -80,6 +80,9 @@ export function mergeConfigWithDefaults(parsed = {}) {
     ...DEFAULT_CONFIG.owner,
     ...(isPlainObject(merged.owner) ? merged.owner : {})
   };
+  merged.owner.wa_id = String(merged.owner.wa_id || '');
+  merged.owner.name = String(merged.owner.name || '');
+  merged.owner.bound = Boolean(merged.owner.bound);
   merged.credentials = {
     ...DEFAULT_CONFIG.credentials,
     ...(isPlainObject(merged.credentials) ? merged.credentials : {})
@@ -199,4 +202,73 @@ export function hasRequiredCredentials(credentials = getCredentials()) {
     credentials.app_secret &&
     credentials.verify_token
   );
+}
+
+export function normalizeWaId(value) {
+  return String(value ?? '');
+}
+
+export function isOwnerWaId(waId, cfg = getConfig()) {
+  const owner = cfg.owner || {};
+  if (!owner.bound) return false;
+  return normalizeWaId(owner.wa_id) === normalizeWaId(waId);
+}
+
+function normalizeDmPolicy(policy) {
+  return ['owner', 'allowlist', 'open'].includes(policy) ? policy : 'owner';
+}
+
+export function isAllowed(waId, profileName = '', {
+  cfg = getConfig(),
+  saveConfigFn = saveConfig
+} = {}) {
+  cfg = cfg || mergeConfigWithDefaults();
+  if (!isPlainObject(cfg.owner)) {
+    cfg.owner = { ...DEFAULT_CONFIG.owner };
+  }
+  cfg.owner.wa_id = normalizeWaId(cfg.owner.wa_id);
+  cfg.owner.name = String(cfg.owner.name || '');
+  cfg.owner.bound = Boolean(cfg.owner.bound);
+  const normalizedWaId = normalizeWaId(waId);
+  if (!normalizedWaId) {
+    return { allowed: false, policy: 'owner', ownerBound: false, reason: 'missing_wa_id' };
+  }
+
+  if (!cfg.owner?.bound) {
+    const previousOwner = cfg.owner;
+    const nextConfig = {
+      ...cfg,
+      owner: {
+        bound: true,
+        wa_id: normalizedWaId,
+        name: String(profileName || normalizedWaId)
+      }
+    };
+
+    if (!saveConfigFn(nextConfig)) {
+      cfg.owner = previousOwner;
+      return { allowed: false, policy: normalizeDmPolicy(cfg.dmPolicy), ownerBound: false, reason: 'owner_bind_failed' };
+    }
+
+    cfg.owner = nextConfig.owner;
+    return { allowed: true, policy: normalizeDmPolicy(cfg.dmPolicy), ownerBound: true, reason: 'owner_auto_bound' };
+  }
+
+  if (isOwnerWaId(normalizedWaId, cfg)) {
+    return { allowed: true, policy: normalizeDmPolicy(cfg.dmPolicy), ownerBound: true, reason: 'owner' };
+  }
+
+  const policy = normalizeDmPolicy(cfg.dmPolicy);
+  if (policy === 'open') {
+    return { allowed: true, policy, ownerBound: true, reason: 'open' };
+  }
+
+  if (policy === 'allowlist') {
+    const allowFrom = Array.isArray(cfg.dmAllowFrom) ? cfg.dmAllowFrom.map(normalizeWaId) : [];
+    if (allowFrom.includes(normalizedWaId)) {
+      return { allowed: true, policy, ownerBound: true, reason: 'allowlist' };
+    }
+  }
+
+  return { allowed: false, policy, ownerBound: true, reason: 'blocked' };
 }

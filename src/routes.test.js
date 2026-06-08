@@ -17,7 +17,15 @@ function sign(raw, secret = credentials.app_secret) {
   return `sha256=${crypto.createHmac('sha256', secret).update(Buffer.from(raw)).digest('hex')}`;
 }
 
-function payload({ phoneNumberId = 'phone-1', id = 'wamid.1', from = '15551234567' } = {}) {
+function payload({
+  phoneNumberId = 'phone-1',
+  id = 'wamid.1',
+  from = '15551234567',
+  contactName = 'Ada',
+  text = 'hello',
+  context = null,
+  type = 'text'
+} = {}) {
   return {
     object: 'whatsapp_business_account',
     entry: [{
@@ -26,13 +34,14 @@ function payload({ phoneNumberId = 'phone-1', id = 'wamid.1', from = '1555123456
         field: 'messages',
         value: {
           metadata: { phone_number_id: phoneNumberId },
-          contacts: [{ wa_id: from, profile: { name: 'Ada' } }],
+          contacts: [{ wa_id: from, profile: { name: contactName } }],
           messages: [{
             from,
             id,
             timestamp: '1780900000',
-            type: 'text',
-            text: { body: 'hello' }
+            type,
+            ...(type === 'text' ? { text: { body: text } } : {}),
+            ...(context ? { context } : {})
           }]
         }
       }]
@@ -221,5 +230,120 @@ describe('webhook routes', () => {
       hasCredentials: true,
       phone_number_id: true
     });
+  });
+
+  it('default handler records allowed text DMs and sends the locked C4 envelope', async () => {
+    const sent = [];
+    const records = [];
+    const history = {
+      recordInbound(entry) {
+        records.push(entry);
+      },
+      getByWamid(id, waId) {
+        if (id === 'wamid.prev' && waId === '15551234567') return { text: 'quoted <body>' };
+        return null;
+      }
+    };
+    const c3App = createApp({
+      deduper: createDeduper(),
+      getCredentialsFn: () => credentials,
+      getConfigFn: () => ({ dmPolicy: 'open', owner: { bound: true, wa_id: 'owner', name: 'Owner' } }),
+      history,
+      isAllowedFn: () => ({ allowed: true, policy: 'open', reason: 'open' }),
+      sendToC4Fn: (channel, endpoint, content) => sent.push({ channel, endpoint, content })
+    });
+    const raw = JSON.stringify(payload({
+      id: 'wamid.current',
+      contactName: 'Ada & Bob',
+      text: 'hello <world>',
+      context: { id: 'wamid.prev', from: '15550000000' }
+    }));
+
+    await request(c3App)
+      .post('/webhook')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', sign(raw))
+      .send(raw)
+      .expect(200);
+
+    await flushAsyncProcessing();
+    expect(records).toEqual([{
+      wamid: 'wamid.current',
+      from: '15551234567',
+      text: 'hello <world>',
+      ts: '1780900000'
+    }]);
+    expect(sent).toEqual([{
+      channel: 'whatsapp-business',
+      endpoint: '15551234567|type:dm|msg:wamid.current',
+      content: '[WhatsApp DM] Ada &amp; Bob said: ' +
+        '<replying-to message-id="wamid.prev" from-user-id="15550000000">quoted &lt;body&gt;</replying-to>' +
+        '<current-message>hello &lt;world&gt;</current-message>'
+    }]);
+    expect(sent[0].content).not.toContain('reply via:');
+  });
+
+  it('default handler drops blocked DMs without recording or forwarding', async () => {
+    const sent = [];
+    const records = [];
+    const history = {
+      recordInbound(entry) {
+        records.push(entry);
+      },
+      getByWamid() {
+        return null;
+      }
+    };
+    const c3App = createApp({
+      deduper: createDeduper(),
+      getCredentialsFn: () => credentials,
+      getConfigFn: () => ({ dmPolicy: 'owner', owner: { bound: true, wa_id: 'owner', name: 'Owner' } }),
+      history,
+      isAllowedFn: () => ({ allowed: false, policy: 'owner', reason: 'blocked' }),
+      sendToC4Fn: (channel, endpoint, content) => sent.push({ channel, endpoint, content })
+    });
+    const raw = JSON.stringify(payload({ id: 'wamid.blocked' }));
+
+    await request(c3App)
+      .post('/webhook')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', sign(raw))
+      .send(raw)
+      .expect(200);
+
+    await flushAsyncProcessing();
+    expect(records).toEqual([]);
+    expect(sent).toEqual([]);
+  });
+
+  it('default handler skips non-text messages in C3', async () => {
+    const sent = [];
+    const history = {
+      recordInbound() {
+        throw new Error('should not record');
+      },
+      getByWamid() {
+        return null;
+      }
+    };
+    const c3App = createApp({
+      deduper: createDeduper(),
+      getCredentialsFn: () => credentials,
+      getConfigFn: () => ({ dmPolicy: 'open', owner: { bound: true, wa_id: 'owner', name: 'Owner' } }),
+      history,
+      isAllowedFn: () => ({ allowed: true, policy: 'open', reason: 'open' }),
+      sendToC4Fn: (channel, endpoint, content) => sent.push({ channel, endpoint, content })
+    });
+    const raw = JSON.stringify(payload({ id: 'wamid.image', type: 'image' }));
+
+    await request(c3App)
+      .post('/webhook')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', sign(raw))
+      .send(raw)
+      .expect(200);
+
+    await flushAsyncProcessing();
+    expect(sent).toEqual([]);
   });
 });

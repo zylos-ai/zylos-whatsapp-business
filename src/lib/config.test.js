@@ -108,6 +108,99 @@ describe('config defaults and credentials', () => {
   });
 });
 
+describe('DM access gate', () => {
+  it('auto-binds owner on first DM and persists the binding', async () => {
+    const { CONFIG_PATH, DEFAULT_CONFIG, isAllowed } = await importConfig();
+    const cfg = {
+      ...DEFAULT_CONFIG,
+      owner: { bound: false, wa_id: '', name: '' },
+      dmPolicy: 'owner'
+    };
+
+    const result = isAllowed(15551234567, 'Ada', { cfg });
+
+    expect(result).toMatchObject({ allowed: true, reason: 'owner_auto_bound' });
+    expect(cfg.owner).toEqual({ bound: true, wa_id: '15551234567', name: 'Ada' });
+    expect(JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')).owner).toEqual(cfg.owner);
+  });
+
+  it('fails closed when owner auto-bind cannot be persisted', async () => {
+    const { DEFAULT_CONFIG, isAllowed } = await importConfig();
+    const cfg = {
+      ...DEFAULT_CONFIG,
+      owner: { bound: false, wa_id: '', name: '' },
+      dmPolicy: 'owner'
+    };
+
+    const result = isAllowed('15551234567', 'Ada', {
+      cfg,
+      saveConfigFn: () => false
+    });
+
+    expect(result).toMatchObject({
+      allowed: false,
+      reason: 'owner_bind_failed'
+    });
+    expect(cfg.owner).toEqual({ bound: false, wa_id: '', name: '' });
+  });
+
+  it('allows bound owner and drops non-owner under owner policy', async () => {
+    const { DEFAULT_CONFIG, isAllowed } = await importConfig();
+    const cfg = {
+      ...DEFAULT_CONFIG,
+      owner: { bound: true, wa_id: '15551234567', name: 'Ada' },
+      dmPolicy: 'owner'
+    };
+
+    expect(isAllowed('15551234567', 'Ada', { cfg }).allowed).toBe(true);
+    expect(isAllowed('16660000000', 'Bob', { cfg })).toMatchObject({
+      allowed: false,
+      policy: 'owner'
+    });
+  });
+
+  it('allows owner plus allowlist under allowlist policy', async () => {
+    const { DEFAULT_CONFIG, isAllowed } = await importConfig();
+    const cfg = {
+      ...DEFAULT_CONFIG,
+      owner: { bound: true, wa_id: '15551234567', name: 'Ada' },
+      dmPolicy: 'allowlist',
+      dmAllowFrom: [16660000000]
+    };
+
+    expect(isAllowed('15551234567', 'Ada', { cfg }).allowed).toBe(true);
+    expect(isAllowed('16660000000', 'Bob', { cfg }).allowed).toBe(true);
+    expect(isAllowed('17770000000', 'Eve', { cfg }).allowed).toBe(false);
+  });
+
+  it('allows all senders under open policy while owner still bypasses', async () => {
+    const { DEFAULT_CONFIG, isAllowed } = await importConfig();
+    const cfg = {
+      ...DEFAULT_CONFIG,
+      owner: { bound: true, wa_id: '15551234567', name: 'Ada' },
+      dmPolicy: 'open'
+    };
+
+    expect(isAllowed('15551234567', 'Ada', { cfg }).allowed).toBe(true);
+    expect(isAllowed('16660000000', 'Bob', { cfg }).allowed).toBe(true);
+  });
+
+  it('treats unknown dmPolicy as owner', async () => {
+    const { DEFAULT_CONFIG, isAllowed } = await importConfig();
+    const cfg = {
+      ...DEFAULT_CONFIG,
+      owner: { bound: true, wa_id: '15551234567', name: 'Ada' },
+      dmPolicy: 'surprise',
+      dmAllowFrom: ['16660000000']
+    };
+
+    expect(isAllowed('16660000000', 'Bob', { cfg })).toMatchObject({
+      allowed: false,
+      policy: 'owner'
+    });
+  });
+});
+
 describe('watchConfig', () => {
   it('reloads on config file change and rename events', async () => {
     const { CONFIG_PATH, DEFAULT_CONFIG, stopWatching, watchConfig } = await importConfig();
