@@ -13,11 +13,17 @@ import {
   stopWatching,
   watchConfig
 } from './lib/config.js';
+import { createDeduper, startDedupPruneTimer } from './lib/dedup.js';
+import { createApp } from './routes.js';
+import http from 'node:http';
 
 const LOG = '[whatsapp-business]';
+const MAX_LISTEN_RETRIES = 5;
 
 let shuttingDown = false;
 let config = null;
+let httpServer = null;
+let dedupPruneTimer = null;
 
 function missingCredentialNames(credentials) {
   return [
@@ -64,8 +70,41 @@ async function main() {
   checkCredentialPresence();
   watchConfig(onConfigChange);
 
-  // C2 mounts the localhost Express app and webhook/internal routes here.
-  console.log(`${LOG} Lifecycle skeleton ready; HTTP server not mounted until C2.`);
+  const deduper = createDeduper();
+  dedupPruneTimer = startDedupPruneTimer(deduper);
+  const app = createApp({ deduper });
+  httpServer = http.createServer(app);
+
+  await startServerWithRetry(config.port);
+  console.log(`${LOG} HTTP server running on 127.0.0.1:${config.port}`);
+}
+
+async function startServerWithRetry(port, maxRetries = MAX_LISTEN_RETRIES) {
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      await new Promise((resolve, reject) => {
+        const onError = (err) => {
+          httpServer.off('error', onError);
+          reject(err);
+        };
+        httpServer.once('error', onError);
+        httpServer.listen(port, '127.0.0.1', () => {
+          httpServer.off('error', onError);
+          resolve();
+        });
+      });
+      return;
+    } catch (err) {
+      if (err.code === 'EADDRINUSE' && attempt < maxRetries) {
+        const delay = attempt * 1000;
+        console.error(`${LOG} Port ${port} in use (attempt ${attempt}/${maxRetries}), retrying in ${delay}ms...`);
+        await new Promise(resolve => setTimeout(resolve, delay));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error(`Failed to bind port ${port} after ${maxRetries} attempts`);
 }
 
 function shutdown(code = 0) {
@@ -73,7 +112,18 @@ function shutdown(code = 0) {
   shuttingDown = true;
   console.log(`${LOG} Shutting down...`);
   stopWatching();
-  process.exit(code);
+  if (dedupPruneTimer) {
+    clearInterval(dedupPruneTimer);
+    dedupPruneTimer = null;
+  }
+
+  const finish = () => process.exit(code);
+  if (httpServer?.listening) {
+    httpServer.close(finish);
+    setTimeout(finish, 2000).unref();
+  } else {
+    finish();
+  }
 }
 
 process.on('SIGINT', () => shutdown(0));
