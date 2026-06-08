@@ -39,6 +39,17 @@ export function parseTemplateMarker(content) {
   return { name, lang, params };
 }
 
+export function parseMediaMarker(content) {
+  const text = String(content ?? '');
+  if (text.startsWith('[MEDIA:image]')) {
+    return { kind: 'image', path: text.slice('[MEDIA:image]'.length).trim() };
+  }
+  if (text.startsWith('[MEDIA:file]')) {
+    return { kind: 'document', path: text.slice('[MEDIA:file]'.length).trim() };
+  }
+  return null;
+}
+
 export function readInternalToken(filePath = path.join(DATA_DIR, '.internal-token')) {
   try {
     return fs.readFileSync(filePath, 'utf8').trim();
@@ -94,6 +105,41 @@ async function postInternalSend(endpoint, payload, {
   return result;
 }
 
+async function postInternalSendMedia(endpoint, payload, {
+  config = getConfig(),
+  internalToken = readInternalToken(),
+  fetchImpl = fetch
+} = {}) {
+  if (!internalToken) {
+    throw new Error('Internal token not found. Is the whatsapp-business service running?');
+  }
+
+  const response = await fetchImpl(`http://127.0.0.1:${config.port || 3987}/internal/send-media`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Internal-Token': internalToken
+    },
+    body: JSON.stringify({
+      endpoint,
+      ...payload
+    }),
+    signal: AbortSignal.timeout(30000)
+  });
+
+  let result = null;
+  try {
+    result = await response.json();
+  } catch {
+    result = null;
+  }
+
+  if (!response.ok || result?.ok === false) {
+    throw new Error(result?.error?.message || `HTTP ${response.status}`);
+  }
+  return result;
+}
+
 export async function sendContent(endpoint, content, {
   config = getConfig(),
   internalToken = readInternalToken(),
@@ -112,6 +158,18 @@ export async function sendContent(endpoint, content, {
   }
 
   const parsedEndpoint = parseEndpoint(endpoint);
+  const media = parseMediaMarker(message);
+  if (media) {
+    const payload = {
+      kind: media.kind,
+      path: media.path
+    };
+    if (parsedEndpoint.msg) {
+      payload.replyToWamid = parsedEndpoint.msg;
+    }
+    return [await postInternalSendMedia(endpoint, payload, { config, internalToken, fetchImpl })];
+  }
+
   const chunks = splitText(message);
   const results = [];
   for (let i = 0; i < chunks.length; i += 1) {

@@ -7,7 +7,8 @@ export function escapeXml(value) {
     .replace(/'/g, '&apos;');
 }
 
-function messageText(message) {
+function messageText(message, overrideText) {
+  if (overrideText !== undefined) return String(overrideText);
   return String(message?.text?.body ?? '');
 }
 
@@ -30,7 +31,10 @@ export function parseEndpoint(endpoint) {
   return result;
 }
 
-export function buildEnvelope(event, quoted = null) {
+export function buildEnvelope(event, quoted = null, {
+  currentText,
+  filePath
+} = {}) {
   const message = event?.message || {};
   const waId = String(message.from || '');
   const username = event?.contactName ? String(event.contactName) : waId;
@@ -47,6 +51,9 @@ export function buildEnvelope(event, quoted = null) {
     );
   }
 
-  parts.push(`<current-message>${escapeXml(messageText(message))}</current-message>`);
+  parts.push(`<current-message>${escapeXml(messageText(message, currentText))}</current-message>`);
+  if (filePath) {
+    parts.push(` ---- file: ${String(filePath)}`);
+  }
   return parts.join('');
 }

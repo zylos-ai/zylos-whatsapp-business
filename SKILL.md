@@ -25,6 +25,7 @@ lifecycle:
     - config.json
     - window-state.json
     - history
+    - media/
     - logs/
 
 upgrade:

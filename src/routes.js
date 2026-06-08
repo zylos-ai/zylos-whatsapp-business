@@ -1,13 +1,28 @@
 import express from 'express';
 import { getConfig, getCredentials, isAllowed } from './lib/config.js';
 import { sendToC4 } from './lib/c4.js';
-import { sendTemplate, sendText } from './lib/cloud-api.js';
+import {
+  downloadMedia,
+  getMediaUrl,
+  sendMedia,
+  sendTemplate,
+  sendText,
+  uploadMedia
+} from './lib/cloud-api.js';
 import { buildEndpoint, buildEnvelope, parseEndpoint } from './lib/format.js';
 import { verifyInternalToken } from './lib/internal-token.js';
+import {
+  isMediaTooLarge,
+  outboundMediaFile,
+  saveInboundMedia
+} from './lib/media.js';
 import { verifyHubToken, verifySignature } from './lib/signature.js';
 
 const LOG = '[whatsapp-business]';
 const OUTSIDE_WINDOW_ERROR = 'outside_24h_window: free-form not allowed; send an approved template or wait for the user to message first';
+const INBOUND_MEDIA_TYPES = new Set(['image', 'document', 'audio', 'video']);
+const SKIP_MEDIA_TYPES = new Set(['location', 'contacts', 'sticker']);
+const OUTBOUND_MEDIA_TYPES = new Set(['image', 'document']);
 
 function asArray(value) {
   return Array.isArray(value) ? value : [];
@@ -32,6 +47,23 @@ function webhookTimestampToMs(timestamp) {
   const numeric = Number(timestamp);
   if (!Number.isFinite(numeric) || numeric <= 0) return Date.now();
   return numeric < 1e12 ? numeric * 1000 : numeric;
+}
+
+function mediaPayload(message, type) {
+  return message?.[type] || {};
+}
+
+function mediaPlaceholder(message, type) {
+  const payload = mediaPayload(message, type);
+  if (type === 'document') {
+    return `[document: ${String(payload.filename || 'document')}]`;
+  }
+  return `[${type}]`;
+}
+
+function mediaCaptionOrPlaceholder(message, type) {
+  const payload = mediaPayload(message, type);
+  return String(payload.caption || mediaPlaceholder(message, type));
 }
 
 export function extractWebhookMessages(body, credentials, deduper) {
@@ -74,8 +106,12 @@ export async function handleInboundMessage(event, {
   history,
   windowState = null,
   getConfigFn = getConfig,
+  getCredentialsFn = getCredentials,
   isAllowedFn = isAllowed,
-  sendToC4Fn = sendToC4
+  sendToC4Fn = sendToC4,
+  getMediaUrlFn = getMediaUrl,
+  downloadMediaFn = downloadMedia,
+  saveInboundMediaFn = saveInboundMedia
 } = {}) {
   if (!history) {
     throw new Error('handleInboundMessage requires history');
@@ -89,14 +125,67 @@ export async function handleInboundMessage(event, {
 
   windowState?.recordInbound?.(waId, webhookTimestampToMs(message.timestamp));
 
-  if (type !== 'text') {
+  const gate = isAllowedFn(waId, profileName, { cfg: getConfigFn() });
+  if (!gate.allowed) {
+    console.log(`${LOG} Dropping DM from non-allowed sender ${waId} (dmPolicy=${gate.policy}, reason=${gate.reason})`);
+    return;
+  }
+
+  if (SKIP_MEDIA_TYPES.has(type)) {
     console.log(`${LOG} Skipping unsupported inbound message type=${type} id=${wamid}`);
     return;
   }
 
-  const gate = isAllowedFn(waId, profileName, { cfg: getConfigFn() });
-  if (!gate.allowed) {
-    console.log(`${LOG} Dropping DM from non-allowed sender ${waId} (dmPolicy=${gate.policy}, reason=${gate.reason})`);
+  if (INBOUND_MEDIA_TYPES.has(type)) {
+    const credentials = getCredentialsFn();
+    const payload = mediaPayload(message, type);
+    const mediaId = String(payload.id || '');
+    let currentText = mediaCaptionOrPlaceholder(message, type);
+    let filePath = '';
+
+    if (!mediaId) {
+      currentText = `${currentText} [${type} download failed]`;
+    } else {
+      try {
+        const metadata = await getMediaUrlFn(mediaId, { credentials });
+        if (isMediaTooLarge(type, metadata.file_size)) {
+          console.log(`${LOG} Skipping inbound ${type} media id=${mediaId}: metadata size too large`);
+          currentText = `${currentText} [${type} too large]`;
+        } else {
+          const buffer = await downloadMediaFn(metadata.url, { credentials });
+          if (isMediaTooLarge(type, buffer.length)) {
+            console.log(`${LOG} Skipping inbound ${type} media id=${mediaId}: downloaded size too large`);
+            currentText = `${currentText} [${type} too large]`;
+          } else {
+            filePath = saveInboundMediaFn(mediaId, metadata.mime_type || payload.mime_type, buffer);
+          }
+        }
+      } catch (err) {
+        console.warn(`${LOG} Failed to download inbound ${type} media id=${mediaId}: ${err.message}`);
+        currentText = `${currentText} [${type} download failed]`;
+      }
+    }
+
+    history.recordInbound({
+      wamid,
+      from: waId,
+      text: currentText,
+      ts: message.timestamp || new Date().toISOString()
+    });
+
+    const quoted = message.context?.id ? history.getByWamid(message.context.id, waId) : null;
+    const envelope = buildEnvelope(event, quoted, { currentText, filePath });
+    const endpoint = buildEndpoint(waId, wamid);
+    sendToC4Fn('whatsapp-business', endpoint, envelope, {
+      onReject: (errMsg) => {
+        console.warn(`${LOG} C4 rejected inbound media id=${wamid}: ${errMsg}`);
+      }
+    });
+    return;
+  }
+
+  if (type !== 'text') {
+    console.log(`${LOG} Skipping unsupported inbound message type=${type} id=${wamid}`);
     return;
   }
 
@@ -228,6 +317,48 @@ async function handleInternalSend(req, res, {
   }
 }
 
+async function handleInternalSendMedia(req, res, {
+  getCredentialsFn,
+  history,
+  uploadMediaFn,
+  sendMediaFn
+}) {
+  const body = req.body || {};
+  const parsedEndpoint = parseEndpoint(body.endpoint);
+  const kind = String(body.kind || '');
+
+  if (!body.endpoint) {
+    return jsonError(res, 400, 'missing endpoint');
+  }
+  if (!parsedEndpoint.waId || parsedEndpoint.type !== 'dm') {
+    return jsonError(res, 400, 'invalid endpoint');
+  }
+  if (!OUTBOUND_MEDIA_TYPES.has(kind)) {
+    return jsonError(res, 400, 'invalid media kind');
+  }
+  if (!body.path) {
+    return jsonError(res, 400, 'missing media path');
+  }
+
+  try {
+    const credentials = getCredentialsFn();
+    const media = outboundMediaFile(body.path, kind);
+    const uploadedId = await uploadMediaFn(media.buffer, media.mimeType, media.filename, { credentials });
+    const replyToWamid = body.replyToWamid ?? parsedEndpoint.msg;
+    const wamid = await sendMediaFn(parsedEndpoint.waId, kind, uploadedId, {
+      filename: media.filename,
+      replyToWamid,
+      credentials
+    });
+    const text = kind === 'image' ? '[image]' : `[document:${media.filename}]`;
+    history?.recordOutgoing?.({ wamid, wa_id: parsedEndpoint.waId, text });
+    return res.json({ ok: true, wamid });
+  } catch (err) {
+    const status = err.code === 'media_too_large' ? 400 : 502;
+    return jsonError(res, status, err.message || 'send media failed', err.code);
+  }
+}
+
 export function registerRoutes(app, {
   deduper,
   getCredentialsFn = getCredentials,
@@ -238,6 +369,11 @@ export function registerRoutes(app, {
   sendToC4Fn = sendToC4,
   sendTextFn = sendText,
   sendTemplateFn = sendTemplate,
+  getMediaUrlFn = getMediaUrl,
+  downloadMediaFn = downloadMedia,
+  saveInboundMediaFn = saveInboundMedia,
+  uploadMediaFn = uploadMedia,
+  sendMediaFn = sendMedia,
   isAllowedFn = isAllowed,
   handleMessage = null
 } = {}) {
@@ -248,8 +384,12 @@ export function registerRoutes(app, {
     history,
     windowState,
     getConfigFn,
+    getCredentialsFn,
     isAllowedFn,
-    sendToC4Fn
+    sendToC4Fn,
+    getMediaUrlFn,
+    downloadMediaFn,
+    saveInboundMediaFn
   }));
 
   app.use('/internal', (req, res, next) => {
@@ -270,6 +410,17 @@ export function registerRoutes(app, {
       sendTemplateFn
     }).catch(err => {
       jsonError(res, 500, err.message || 'send failed', err.code);
+    });
+  });
+
+  app.post('/internal/send-media', express.json({ limit: '128kb' }), (req, res) => {
+    handleInternalSendMedia(req, res, {
+      getCredentialsFn,
+      history,
+      uploadMediaFn,
+      sendMediaFn
+    }).catch(err => {
+      jsonError(res, 500, err.message || 'send media failed', err.code);
     });
   });
 

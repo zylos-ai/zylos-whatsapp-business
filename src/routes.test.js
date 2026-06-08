@@ -24,7 +24,8 @@ function payload({
   contactName = 'Ada',
   text = 'hello',
   context = null,
-  type = 'text'
+  type = 'text',
+  media = {}
 } = {}) {
   return {
     object: 'whatsapp_business_account',
@@ -41,6 +42,7 @@ function payload({
             timestamp: '1780900000',
             type,
             ...(type === 'text' ? { text: { body: text } } : {}),
+            ...(type !== 'text' ? { [type]: media } : {}),
             ...(context ? { context } : {})
           }]
         }
@@ -317,7 +319,7 @@ describe('webhook routes', () => {
     expect(sent).toEqual([]);
   });
 
-  it('default handler skips non-text messages in C3', async () => {
+  it('default handler skips unsupported non-text messages in C5', async () => {
     const sent = [];
     const history = {
       recordInbound() {
@@ -335,7 +337,7 @@ describe('webhook routes', () => {
       isAllowedFn: () => ({ allowed: true, policy: 'open', reason: 'open' }),
       sendToC4Fn: (channel, endpoint, content) => sent.push({ channel, endpoint, content })
     });
-    const raw = JSON.stringify(payload({ id: 'wamid.image', type: 'image' }));
+    const raw = JSON.stringify(payload({ id: 'wamid.location', type: 'location' }));
 
     await request(c3App)
       .post('/webhook')
@@ -346,6 +348,130 @@ describe('webhook routes', () => {
 
     await flushAsyncProcessing();
     expect(sent).toEqual([]);
+  });
+
+  it('default handler downloads inbound image media, saves it, and appends a file trailer', async () => {
+    const sent = [];
+    const records = [];
+    const saved = [];
+    const history = {
+      recordInbound(entry) {
+        records.push(entry);
+      },
+      getByWamid() {
+        return null;
+      }
+    };
+    const c5App = createApp({
+      deduper: createDeduper(),
+      getCredentialsFn: () => credentials,
+      getConfigFn: () => ({ dmPolicy: 'open', owner: { bound: true, wa_id: 'owner', name: 'Owner' } }),
+      history,
+      isAllowedFn: () => ({ allowed: true, policy: 'open', reason: 'open' }),
+      getMediaUrlFn: async () => ({ url: 'https://lookaside.fbsbx.com/media/1', mime_type: 'image/png', file_size: 3 }),
+      downloadMediaFn: async () => Buffer.from('abc'),
+      saveInboundMediaFn: (mediaId, mimeType, buffer) => {
+        saved.push({ mediaId, mimeType, buffer: buffer.toString('utf8') });
+        return '/abs/media-1.png';
+      },
+      sendToC4Fn: (channel, endpoint, content) => sent.push({ channel, endpoint, content })
+    });
+    const raw = JSON.stringify(payload({
+      id: 'wamid.image',
+      type: 'image',
+      media: { id: 'media-1', caption: 'caption <x>' }
+    }));
+
+    await request(c5App)
+      .post('/webhook')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', sign(raw))
+      .send(raw)
+      .expect(200);
+
+    await flushAsyncProcessing();
+    expect(saved).toEqual([{ mediaId: 'media-1', mimeType: 'image/png', buffer: 'abc' }]);
+    expect(records).toEqual([{ wamid: 'wamid.image', from: '15551234567', text: 'caption <x>', ts: '1780900000' }]);
+    expect(sent).toEqual([{
+      channel: 'whatsapp-business',
+      endpoint: '15551234567|type:dm|msg:wamid.image',
+      content: '[WhatsApp DM] Ada said: <current-message>caption &lt;x&gt;</current-message> ---- file: /abs/media-1.png'
+    }]);
+  });
+
+  it('default handler forwards media placeholders without a trailer on download failure', async () => {
+    const sent = [];
+    const history = {
+      recordInbound() {},
+      getByWamid() {
+        return null;
+      }
+    };
+    const c5App = createApp({
+      deduper: createDeduper(),
+      getCredentialsFn: () => credentials,
+      getConfigFn: () => ({ dmPolicy: 'open', owner: { bound: true, wa_id: 'owner', name: 'Owner' } }),
+      history,
+      isAllowedFn: () => ({ allowed: true, policy: 'open', reason: 'open' }),
+      getMediaUrlFn: async () => {
+        throw new Error('Graph failed');
+      },
+      sendToC4Fn: (channel, endpoint, content) => sent.push({ channel, endpoint, content })
+    });
+    const raw = JSON.stringify(payload({
+      id: 'wamid.doc',
+      type: 'document',
+      media: { id: 'media-doc', filename: 'report.pdf' }
+    }));
+
+    await request(c5App)
+      .post('/webhook')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', sign(raw))
+      .send(raw)
+      .expect(200);
+
+    await flushAsyncProcessing();
+    expect(sent[0].content).toBe(
+      '[WhatsApp DM] Ada said: <current-message>[document: report.pdf] [document download failed]</current-message>'
+    );
+  });
+
+  it('default handler skips oversized inbound media but forwards a note', async () => {
+    const sent = [];
+    const saved = [];
+    const history = {
+      recordInbound() {},
+      getByWamid() {
+        return null;
+      }
+    };
+    const c5App = createApp({
+      deduper: createDeduper(),
+      getCredentialsFn: () => credentials,
+      getConfigFn: () => ({ dmPolicy: 'open', owner: { bound: true, wa_id: 'owner', name: 'Owner' } }),
+      history,
+      isAllowedFn: () => ({ allowed: true, policy: 'open', reason: 'open' }),
+      getMediaUrlFn: async () => ({ url: 'https://lookaside.fbsbx.com/media/1', mime_type: 'image/png', file_size: 5 * 1024 * 1024 + 1 }),
+      saveInboundMediaFn: () => saved.push('saved'),
+      sendToC4Fn: (_channel, _endpoint, content) => sent.push(content)
+    });
+    const raw = JSON.stringify(payload({
+      id: 'wamid.large',
+      type: 'image',
+      media: { id: 'media-large' }
+    }));
+
+    await request(c5App)
+      .post('/webhook')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', sign(raw))
+      .send(raw)
+      .expect(200);
+
+    await flushAsyncProcessing();
+    expect(saved).toEqual([]);
+    expect(sent[0]).toBe('[WhatsApp DM] Ada said: <current-message>[image] [image too large]</current-message>');
   });
 
   it('records inbound window state before forwarding', async () => {
@@ -553,5 +679,122 @@ describe('webhook routes', () => {
       }]
     }]);
     expect(outgoing).toEqual([{ wamid: 'wamid.explicit', wa_id: '1555', text: '[template:hello_world:en_US]' }]);
+  });
+
+  it('guards /internal/send-media with the internal token', async () => {
+    const c5App = createApp({
+      deduper: createDeduper(),
+      getCredentialsFn: () => credentials,
+      internalToken: 'internal-token'
+    });
+
+    await request(c5App)
+      .post('/internal/send-media')
+      .send({ endpoint: '1555|type:dm|msg:wamid.in', kind: 'image', path: '/tmp/x.jpg' })
+      .expect(403, {
+        ok: false,
+        error: { message: 'unauthorized' }
+      });
+  });
+
+  it('uploads and sends outbound media through /internal/send-media', async () => {
+    const tempFile = await import('node:fs').then(fs => {
+      const filePath = `/tmp/wab-route-media-${Date.now()}.pdf`;
+      fs.writeFileSync(filePath, 'pdf');
+      return filePath;
+    });
+    const uploads = [];
+    const sends = [];
+    const outgoing = [];
+    const c5App = createApp({
+      deduper: createDeduper(),
+      getCredentialsFn: () => credentials,
+      internalToken: 'internal-token',
+      history: {
+        recordOutgoing(entry) {
+          outgoing.push(entry);
+        }
+      },
+      uploadMediaFn: async (buffer, mimeType, filename, options) => {
+        uploads.push({ buffer: buffer.toString('utf8'), mimeType, filename, options });
+        return 'media-uploaded';
+      },
+      sendMediaFn: async (to, kind, mediaId, options) => {
+        sends.push({ to, kind, mediaId, options });
+        return 'wamid.media';
+      }
+    });
+
+    await request(c5App)
+      .post('/internal/send-media')
+      .set('X-Internal-Token', 'internal-token')
+      .send({ endpoint: '1555|type:dm|msg:wamid.in', kind: 'document', path: tempFile })
+      .expect(200, { ok: true, wamid: 'wamid.media' });
+
+    expect(uploads[0]).toMatchObject({
+      buffer: 'pdf',
+      mimeType: 'application/pdf',
+      filename: tempFile.split('/').pop(),
+      options: { credentials }
+    });
+    expect(sends[0]).toMatchObject({
+      to: '1555',
+      kind: 'document',
+      mediaId: 'media-uploaded',
+      options: {
+        filename: tempFile.split('/').pop(),
+        replyToWamid: 'wamid.in',
+        credentials
+      }
+    });
+    expect(outgoing).toEqual([{ wamid: 'wamid.media', wa_id: '1555', text: `[document:${tempFile.split('/').pop()}]` }]);
+    await import('node:fs').then(fs => fs.unlinkSync(tempFile));
+  });
+
+  it('rejects invalid outbound media kind', async () => {
+    const c5App = createApp({
+      deduper: createDeduper(),
+      getCredentialsFn: () => credentials,
+      internalToken: 'internal-token'
+    });
+
+    const res = await request(c5App)
+      .post('/internal/send-media')
+      .set('X-Internal-Token', 'internal-token')
+      .send({ endpoint: '1555|type:dm|msg:wamid.in', kind: 'video', path: '/tmp/x.mp4' })
+      .expect(400);
+
+    expect(res.body.error.message).toBe('invalid media kind');
+  });
+
+  it('rejects oversized outbound media before upload', async () => {
+    const fs = await import('node:fs');
+    const tempFile = `/tmp/wab-route-large-${Date.now()}.jpg`;
+    fs.writeFileSync(tempFile, Buffer.alloc(5 * 1024 * 1024 + 1));
+    let uploaded = false;
+    const c5App = createApp({
+      deduper: createDeduper(),
+      getCredentialsFn: () => credentials,
+      internalToken: 'internal-token',
+      uploadMediaFn: async () => {
+        uploaded = true;
+      }
+    });
+
+    const res = await request(c5App)
+      .post('/internal/send-media')
+      .set('X-Internal-Token', 'internal-token')
+      .send({ endpoint: '1555|type:dm|msg:wamid.in', kind: 'image', path: tempFile })
+      .expect(400);
+
+    expect(res.body).toEqual({
+      ok: false,
+      error: {
+        message: 'media_too_large',
+        code: 'media_too_large'
+      }
+    });
+    expect(uploaded).toBe(false);
+    fs.unlinkSync(tempFile);
   });
 });
