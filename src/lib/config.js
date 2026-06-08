@@ -1,50 +1,116 @@
-/**
- * Configuration loader for zylos-whatsapp-business
- *
- * Loads config from ~/zylos/components/whatsapp-business/config.json
- * with hot-reload support via file watcher.
- */
-
-import fs from 'fs';
-import path from 'path';
+import fs from 'node:fs';
+import path from 'node:path';
+import { writeJsonAtomic } from './atomic-write.js';
 
 const HOME = process.env.HOME;
+
 export const DATA_DIR = path.join(HOME, 'zylos/components/whatsapp-business');
 export const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
+export const CONFIG_MODE = 0o600;
 
-// Default configuration
 export const DEFAULT_CONFIG = {
   enabled: true,
-  settings: {}
+  port: 3987,
+  credentials: {
+    phone_number_id: '',
+    waba_id: '',
+    access_token: '',
+    app_secret: '',
+    verify_token: ''
+  },
+  graph_version: 'v21.0',
+  webhook_path: '/whatsapp-business/webhook',
+  owner: {
+    bound: false,
+    wa_id: '',
+    name: ''
+  },
+  dmPolicy: 'owner',
+  dmAllowFrom: [],
+  dmWelcomeMessage: '',
+  dmDisabledMessage: "Sorry, I'm not available for messages right now.",
+  window: {
+    track: true,
+    defaultTemplate: '',
+    defaultTemplateLang: 'en_US'
+  },
+  message: {
+    context_messages: 10
+  },
+  debounceMs: 0
 };
 
 let config = null;
 let configWatcher = null;
+let configReloadTimer = null;
+let configWatcherActive = false;
 
-/**
- * Load configuration from file
- * @returns {Object} Configuration object
- */
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function clone(value) {
+  return structuredClone(value);
+}
+
+function deepMerge(defaults, parsed) {
+  const result = clone(defaults);
+  if (!isPlainObject(parsed)) return result;
+
+  for (const [key, value] of Object.entries(parsed)) {
+    if (isPlainObject(value) && isPlainObject(result[key])) {
+      result[key] = deepMerge(result[key], value);
+    } else if (Array.isArray(value)) {
+      result[key] = [...value];
+    } else if (value !== undefined) {
+      result[key] = value;
+    }
+  }
+  return result;
+}
+
+export function mergeConfigWithDefaults(parsed = {}) {
+  const merged = deepMerge(DEFAULT_CONFIG, parsed);
+  merged.port = Number.isFinite(Number(merged.port)) ? Number(merged.port) : DEFAULT_CONFIG.port;
+  merged.debounceMs = Number.isFinite(Number(merged.debounceMs))
+    ? Math.max(0, Number(merged.debounceMs))
+    : DEFAULT_CONFIG.debounceMs;
+  merged.dmAllowFrom = Array.isArray(merged.dmAllowFrom) ? merged.dmAllowFrom.map(String) : [];
+  merged.owner = {
+    ...DEFAULT_CONFIG.owner,
+    ...(isPlainObject(merged.owner) ? merged.owner : {})
+  };
+  merged.credentials = {
+    ...DEFAULT_CONFIG.credentials,
+    ...(isPlainObject(merged.credentials) ? merged.credentials : {})
+  };
+  merged.window = {
+    ...DEFAULT_CONFIG.window,
+    ...(isPlainObject(merged.window) ? merged.window : {})
+  };
+  merged.message = {
+    ...DEFAULT_CONFIG.message,
+    ...(isPlainObject(merged.message) ? merged.message : {})
+  };
+  return merged;
+}
+
 export function loadConfig() {
   try {
     if (fs.existsSync(CONFIG_PATH)) {
-      const content = fs.readFileSync(CONFIG_PATH, 'utf8');
-      config = { ...DEFAULT_CONFIG, ...JSON.parse(content) };
+      const parsed = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+      config = mergeConfigWithDefaults(parsed);
     } else {
       console.warn(`[whatsapp-business] Config file not found: ${CONFIG_PATH}`);
-      config = { ...DEFAULT_CONFIG };
+      config = mergeConfigWithDefaults();
     }
   } catch (err) {
     console.error(`[whatsapp-business] Failed to load config: ${err.message}`);
-    config = { ...DEFAULT_CONFIG };
+    config = mergeConfigWithDefaults();
   }
   return config;
 }
 
-/**
- * Get current configuration
- * @returns {Object} Configuration object
- */
 export function getConfig() {
   if (!config) {
     loadConfig();
@@ -52,48 +118,85 @@ export function getConfig() {
   return config;
 }
 
-/**
- * Save configuration to file
- * @param {Object} newConfig - Configuration to save
- */
 export function saveConfig(newConfig) {
   try {
-    fs.writeFileSync(CONFIG_PATH, JSON.stringify(newConfig, null, 2));
-    config = newConfig;
+    const merged = mergeConfigWithDefaults(newConfig);
+    writeJsonAtomic(CONFIG_PATH, merged, CONFIG_MODE);
+    config = merged;
+    return true;
   } catch (err) {
     console.error(`[whatsapp-business] Failed to save config: ${err.message}`);
-    throw err;
+    return false;
   }
 }
 
-/**
- * Start watching config file for changes
- * @param {Function} onChange - Callback when config changes
- */
 export function watchConfig(onChange) {
-  if (configWatcher) {
-    configWatcher.close();
-  }
+  stopWatching();
 
-  if (fs.existsSync(CONFIG_PATH)) {
-    configWatcher = fs.watch(CONFIG_PATH, (eventType) => {
-      if (eventType === 'change') {
-        console.log('[whatsapp-business] Config file changed, reloading...');
-        loadConfig();
-        if (onChange) {
-          onChange(config);
-        }
-      }
-    });
-  }
+  const configDir = path.dirname(CONFIG_PATH);
+  const configBase = path.basename(CONFIG_PATH);
+
+  fs.mkdirSync(configDir, { recursive: true });
+
+  const scheduleReload = () => {
+    if (!configWatcherActive) return;
+    if (configReloadTimer) clearTimeout(configReloadTimer);
+    configReloadTimer = setTimeout(() => {
+      configReloadTimer = null;
+      if (!configWatcherActive || !fs.existsSync(CONFIG_PATH)) return;
+      console.log('[whatsapp-business] Config file changed, reloading...');
+      loadConfig();
+      if (onChange) onChange(config);
+    }, 100);
+  };
+
+  configWatcherActive = true;
+  configWatcher = fs.watch(configDir, (eventType, filename) => {
+    if (
+      (eventType === 'change' || eventType === 'rename') &&
+      filename &&
+      String(filename) === configBase
+    ) {
+      scheduleReload();
+    }
+  });
+
+  configWatcher.on('error', (err) => {
+    console.warn(`[whatsapp-business] Config watcher error: ${err.message}`);
+    stopWatching();
+  });
 }
 
-/**
- * Stop watching config file
- */
 export function stopWatching() {
+  configWatcherActive = false;
+  if (configReloadTimer) {
+    clearTimeout(configReloadTimer);
+    configReloadTimer = null;
+  }
   if (configWatcher) {
     configWatcher.close();
     configWatcher = null;
   }
+}
+
+export function getCredentials() {
+  const cfg = getConfig();
+  const creds = cfg.credentials || {};
+  return {
+    phone_number_id: String(creds.phone_number_id || process.env.WAB_PHONE_NUMBER_ID || ''),
+    access_token: String(creds.access_token || process.env.WAB_ACCESS_TOKEN || ''),
+    app_secret: String(creds.app_secret || process.env.WAB_APP_SECRET || ''),
+    verify_token: String(creds.verify_token || process.env.WAB_VERIFY_TOKEN || ''),
+    waba_id: String(creds.waba_id || process.env.WAB_WABA_ID || ''),
+    graph_version: String(cfg.graph_version || process.env.WAB_GRAPH_VERSION || DEFAULT_CONFIG.graph_version)
+  };
+}
+
+export function hasRequiredCredentials(credentials = getCredentials()) {
+  return Boolean(
+    credentials.phone_number_id &&
+    credentials.access_token &&
+    credentials.app_secret &&
+    credentials.verify_token
+  );
 }
