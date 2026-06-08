@@ -1,6 +1,6 @@
-# zylos-whatsapp-business (WAB) — DESIGN DRAFT
+# zylos-whatsapp-business (WAB) — DESIGN (v1)
 
-> Official WhatsApp Business Platform / Cloud API channel for Zylos. Inbound = HTTPS webhook; outbound = Graph REST. Structurally mirrors `zylos-ms-teams`. **Draft for review** — open questions for Felix at the end.
+> Official WhatsApp Business Platform / Cloud API channel for Zylos. Inbound = HTTPS webhook; outbound = Graph REST. Structurally mirrors `zylos-ms-teams`. **v1 scope locked 2026-06-08** (see end).
 
 ## 0. Shape at a glance
 
@@ -35,13 +35,10 @@ Single file, secrets + runtime together. `credentials` sub-object groups secrets
   "webhook_path": "/whatsapp-business/webhook",  // external; internal route served at "/webhook"
 
   "owner": { "bound": false, "wa_id": "", "name": "" },   // wa_id = E.164 phone (no '+')
-  "dmPolicy": "owner",                // open | allowlist | owner | (pairing — OQ-3)
+  "dmPolicy": "owner",                // open | allowlist | owner  (pairing deferred to v1.1)
   "dmAllowFrom": [],
   "dmWelcomeMessage": "",
   "dmDisabledMessage": "Sorry, I'm not available for messages right now.",
-
-  "groupPolicy": "disabled",          // groups likely N/A for Cloud API (OQ-1)
-  "groups": {},
 
   "window": {                         // 24h customer-service window
     "track": true,
@@ -209,14 +206,14 @@ Keeping it clean: (1) handler keys off `value.metadata.phone_number_id` and drop
 | **C7 — Thinking indicator + health/doctor** | clear-thinking; `/health`; small `doctor` CLI | solo |
 | **C8 — Admin CLI + docs** | `admin.js` (show/set-owner/set-dm-policy/allow-list/set-window-template; config lock); README/SKILL/CHANGELOG | solo (partition the lock if hand-rolled) |
 
-Deferred: voice transcription, reactions, pairing (OQ-3), groups (OQ-1), link-by-URL media (OQ-5).
+Deferred to v1.1+: voice transcription, reactions, pairing, link-by-URL media.
 
-## Open questions for Felix
-- **OQ-1 (groups):** Cloud API has **no group messaging** (1:1 only). Recommend DM-only v1; keep `groupPolicy`/`groups` inert in schema.
-- **OQ-2 (templates):** v1 *sends* approved templates by name; authoring/approval (Meta dashboard) out of scope. Confirm.
-- **OQ-3 (pairing):** include `dmPolicy: pairing` (owner-approval queue) in v1, or defer? (Default `owner` already gates; pairing is a clean later add.)
-- **OQ-4 (media floor):** v1 = text + image + document (in/out); audio/video inbound download, transcription deferred; location/contacts/sticker logged-skipped. Confirm.
-- **OQ-5 (media link-mode):** upload-by-id only for v1 (no public URL), or also `image.link`/`document.link` passthrough?
-- **OQ-6 (window hint):** carry `[window: expires in Nm]` in the envelope so agent knows free-form is lapsing? (Risk: noise.)
-- **OQ-7 (typing):** WhatsApp indicator support is thin — file-marker thinking acceptable?
-- **OQ-8 (router HMAC):** in router-mode, forward exact raw body (Meta's signature verifies) or re-sign with `app_secret`? Needs Local's input on the eventual router; deferred with the routing decision.
+## v1 scope — LOCKED (Felix, 2026-06-08)
+- **OQ-1 → DM-only, group axis REMOVED entirely** from the config schema (no inert `groupPolicy`/`groups` dead config — "don't keep tabs on what isn't there"). WAB is a pure 1:1 DM channel; access control is **single-axis** (`dmPolicy`/`dmAllowFrom`/`owner`).
+- **OQ-2 → templates send-only** (send approved templates by name; authoring/approval done in Meta dashboard, out of scope).
+- **OQ-3 → pairing DEFERRED to v1.1** (default `owner`/`allowlist` gates access for v1).
+- **OQ-4 → media floor:** text + image + document (in & out); audio/video inbound *download* (transcription deferred); location/contacts/sticker logged-and-skipped.
+- **OQ-5 → upload-by-id only** (no public-URL/link-mode in v1).
+- **OQ-6 → no window-expiry hint** in the envelope.
+- **OQ-7 → file-marker thinking indicator.**
+- **OQ-8 → router-HMAC deferred** with the routing (Phase 0) decision; resolve with Local then.
