@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { writeJsonAtomic } from './atomic-write.js';
 
@@ -23,6 +25,25 @@ function modeOf(filePath) {
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function runNodeEval(source, env = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', source], {
+      cwd: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..'),
+      env: { ...process.env, ...env },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', code => {
+      if (code === 0) resolve({ stdout, stderr });
+      else reject(new Error(`node exited ${code}: ${stderr}`));
+    });
+  });
 }
 
 beforeEach(() => {
@@ -112,6 +133,97 @@ describe('config defaults and credentials', () => {
     saveConfig({ credentials: {}, graph_version: 'v21.0' });
 
     expect(getCredentials().graph_version).toBe('v21.0');
+  });
+
+  it('merges object saves with the current config under the lock', async () => {
+    const { CONFIG_PATH, DEFAULT_CONFIG, saveConfig } = await importConfig();
+
+    saveConfig({
+      ...DEFAULT_CONFIG,
+      credentials: { access_token: 'secret-token' },
+      dmPolicy: 'owner'
+    });
+    saveConfig({ dmPolicy: 'open' });
+
+    const saved = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+    expect(saved.credentials.access_token).toBe('secret-token');
+    expect(saved.dmPolicy).toBe('open');
+  });
+});
+
+describe('config lock', () => {
+  it('serializes concurrent writers without losing updates', async () => {
+    const { CONFIG_PATH, DEFAULT_CONFIG, saveConfig } = await importConfig();
+    saveConfig(DEFAULT_CONFIG);
+    const source = `
+      import { saveConfig } from './src/lib/config.js';
+      const value = process.env.WAB_TEST_VALUE;
+      const delay = Number(process.env.WAB_TEST_DELAY || 0);
+      const ok = saveConfig(current => {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+        const next = new Set(Array.isArray(current.dmAllowFrom) ? current.dmAllowFrom.map(String) : []);
+        next.add(value);
+        return { ...current, dmAllowFrom: [...next].sort() };
+      });
+      process.exit(ok ? 0 : 1);
+    `;
+
+    await Promise.all([
+      runNodeEval(source, { HOME: tempRoot, WAB_TEST_VALUE: '1111', WAB_TEST_DELAY: '200' }),
+      runNodeEval(source, { HOME: tempRoot, WAB_TEST_VALUE: '2222', WAB_TEST_DELAY: '0' })
+    ]);
+
+    expect(JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')).dmAllowFrom).toEqual(['1111', '2222']);
+  });
+
+  it('steals stale locks and writes the replacement config', async () => {
+    const { CONFIG_LOCK_PATH, CONFIG_PATH, DEFAULT_CONFIG, saveConfig } = await importConfig();
+    fs.mkdirSync(path.dirname(CONFIG_LOCK_PATH), { recursive: true });
+    fs.writeFileSync(CONFIG_LOCK_PATH, JSON.stringify({ pid: 999999, createdAt: 'old' }), { mode: 0o600 });
+    const old = new Date(Date.now() - 30000);
+    fs.utimesSync(CONFIG_LOCK_PATH, old, old);
+
+    expect(saveConfig({ ...DEFAULT_CONFIG, port: 3999 })).toBe(true);
+    expect(fs.existsSync(CONFIG_LOCK_PATH)).toBe(false);
+    expect(JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')).port).toBe(3999);
+  });
+
+  it('releases the lock when a save updater throws', async () => {
+    const { CONFIG_LOCK_PATH, CONFIG_PATH, DEFAULT_CONFIG, saveConfig } = await importConfig();
+
+    expect(saveConfig(() => {
+      throw new Error('boom');
+    })).toBe(false);
+    expect(fs.existsSync(CONFIG_LOCK_PATH)).toBe(false);
+    expect(saveConfig({ ...DEFAULT_CONFIG, port: 3998 })).toBe(true);
+    expect(JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')).port).toBe(3998);
+  });
+
+  it('creates the config lock with 0600 permissions', async () => {
+    const { CONFIG_LOCK_PATH, DEFAULT_CONFIG, saveConfig } = await importConfig();
+    let mode;
+
+    expect(saveConfig(current => {
+      mode = modeOf(CONFIG_LOCK_PATH);
+      return { ...current, ...DEFAULT_CONFIG, port: 3997 };
+    })).toBe(true);
+
+    expect(mode).toBe(0o600);
+  });
+
+  it('does not let a stolen-from holder release a newer lock', async () => {
+    const { acquireConfigLock } = await importConfig();
+    const lockPath = path.join(tempRoot, 'stolen.lock');
+    const releaseA = acquireConfigLock({ lockPath, staleMs: 1, timeoutMs: 100 });
+    const old = new Date(Date.now() - 30000);
+    fs.utimesSync(lockPath, old, old);
+
+    const releaseB = acquireConfigLock({ lockPath, staleMs: 1, timeoutMs: 100 });
+    releaseA();
+    expect(fs.existsSync(lockPath)).toBe(true);
+
+    releaseB();
+    expect(fs.existsSync(lockPath)).toBe(false);
   });
 });
 
