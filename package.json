@@ -1,0 +1,30 @@
+{
+  "name": "zylos-whatsapp-business",
+  "version": "0.1.0",
+  "description": "Official WhatsApp Business Platform (Cloud API) channel for Zylos agents",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "homepage": "https://github.com/zylos-ai/zylos-whatsapp-business#readme",
+  "bugs": {
+    "url": "https://github.com/zylos-ai/zylos-whatsapp-business/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zylos-ai/zylos-whatsapp-business.git"
+  },
+  "keywords": [
+    "zylos",
+    "whatsapp-business",
+    "agent"
+  ],
+  "author": "Zylos AI",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {}
+}
