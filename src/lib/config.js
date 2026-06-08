@@ -1,12 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { writeJsonAtomic } from './atomic-write.js';
 
 const HOME = process.env.HOME;
 
 export const DATA_DIR = path.join(HOME, 'zylos/components/whatsapp-business');
 export const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
+export const CONFIG_LOCK_PATH = path.join(DATA_DIR, '.config.lock');
 export const CONFIG_MODE = 0o600;
+export const CONFIG_LOCK_MODE = 0o600;
+export const CONFIG_LOCK_STALE_MS = 10000;
+export const CONFIG_LOCK_TIMEOUT_MS = 5000;
 
 export const DEFAULT_CONFIG = {
   enabled: true,
@@ -70,6 +75,106 @@ function deepMerge(defaults, parsed) {
   return result;
 }
 
+function sleepSync(ms) {
+  const buffer = new SharedArrayBuffer(4);
+  Atomics.wait(new Int32Array(buffer), 0, 0, ms);
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+function readLockPid(lockPath) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    const pid = Number(parsed.pid);
+    return Number.isInteger(pid) ? pid : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function lockIsStale(lockPath, staleMs) {
+  try {
+    const stat = fs.statSync(lockPath);
+    if (Date.now() - stat.mtimeMs > staleMs) return true;
+    const pid = readLockPid(lockPath);
+    return Boolean(pid && !isProcessAlive(pid));
+  } catch (err) {
+    if (err.code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+export function acquireConfigLock({
+  lockPath = CONFIG_LOCK_PATH,
+  staleMs = CONFIG_LOCK_STALE_MS,
+  timeoutMs = CONFIG_LOCK_TIMEOUT_MS,
+  retryMs = 25
+} = {}) {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const deadline = Date.now() + timeoutMs;
+  let attempt = 0;
+
+  while (Date.now() <= deadline) {
+    const lockToken = {
+      pid: process.pid,
+      createdAt: new Date().toISOString(),
+      token: randomUUID()
+    };
+    try {
+      const fd = fs.openSync(lockPath, 'wx', CONFIG_LOCK_MODE);
+      try {
+        fs.writeFileSync(fd, JSON.stringify(lockToken));
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.chmodSync(lockPath, CONFIG_LOCK_MODE);
+      return () => {
+        try {
+          const currentToken = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+          if (
+            currentToken?.pid !== lockToken.pid ||
+            currentToken?.createdAt !== lockToken.createdAt ||
+            currentToken?.token !== lockToken.token
+          ) {
+            return;
+          }
+          fs.unlinkSync(lockPath);
+        } catch (err) {
+          if (err.code !== 'ENOENT') throw err;
+        }
+      };
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      if (lockIsStale(lockPath, staleMs)) {
+        try {
+          fs.unlinkSync(lockPath);
+        } catch (unlinkErr) {
+          if (unlinkErr.code !== 'ENOENT') throw unlinkErr;
+        }
+        continue;
+      }
+      attempt += 1;
+      sleepSync(Math.min(250, retryMs * attempt));
+    }
+  }
+
+  throw new Error(`Timed out waiting for config lock: ${lockPath}`);
+}
+
+function readConfigForWrite() {
+  if (!fs.existsSync(CONFIG_PATH)) return mergeConfigWithDefaults();
+  const parsed = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+  return mergeConfigWithDefaults(parsed);
+}
+
 export function mergeConfigWithDefaults(parsed = {}) {
   const merged = deepMerge(DEFAULT_CONFIG, parsed);
   merged.port = Number.isFinite(Number(merged.port)) ? Number(merged.port) : DEFAULT_CONFIG.port;
@@ -124,14 +229,22 @@ export function getConfig() {
 }
 
 export function saveConfig(newConfig) {
+  let release = null;
   try {
-    const merged = mergeConfigWithDefaults(newConfig);
+    release = acquireConfigLock();
+    const current = readConfigForWrite();
+    const nextConfig = typeof newConfig === 'function'
+      ? newConfig(clone(current))
+      : deepMerge(current, newConfig);
+    const merged = mergeConfigWithDefaults(nextConfig);
     writeJsonAtomic(CONFIG_PATH, merged, CONFIG_MODE);
     config = merged;
     return true;
   } catch (err) {
     console.error(`[whatsapp-business] Failed to save config: ${err.message}`);
     return false;
+  } finally {
+    if (release) release();
   }
 }
 
@@ -238,21 +351,23 @@ export function isAllowed(waId, profileName = '', {
 
   if (!cfg.owner?.bound) {
     const previousOwner = cfg.owner;
-    const nextConfig = {
-      ...cfg,
+    if (!saveConfigFn(current => ({
+      ...current,
       owner: {
         bound: true,
         wa_id: normalizedWaId,
         name: String(profileName || normalizedWaId)
       }
-    };
-
-    if (!saveConfigFn(nextConfig)) {
+    }))) {
       cfg.owner = previousOwner;
       return { allowed: false, policy: normalizeDmPolicy(cfg.dmPolicy), ownerBound: false, reason: 'owner_bind_failed' };
     }
 
-    cfg.owner = nextConfig.owner;
+    cfg.owner = {
+      bound: true,
+      wa_id: normalizedWaId,
+      name: String(profileName || normalizedWaId)
+    };
     return { allowed: true, policy: normalizeDmPolicy(cfg.dmPolicy), ownerBound: true, reason: 'owner_auto_bound' };
   }
 

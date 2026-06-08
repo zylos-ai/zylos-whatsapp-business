@@ -37,6 +37,7 @@ Single file, secrets + runtime together. `credentials` sub-object groups secrets
   "owner": { "bound": false, "wa_id": "", "name": "" },   // wa_id = E.164 phone (no '+')
   "dmPolicy": "owner",                // open | allowlist | owner  (pairing deferred to v1.1)
   "dmAllowFrom": [],
+  "markReadOnInbound": true,
   "dmWelcomeMessage": "",
   "dmDisabledMessage": "Sorry, I'm not available for messages right now.",
 
@@ -179,7 +180,7 @@ Localhost-bound, guarded by `X-Internal-Token` (random per-process, `DATA_DIR/.i
 | `POST /internal/send` | text + reply; 24h guard + template fallback; record outgoing; `{ok, usedTemplate?, wamid?}` |
 | `POST /internal/send-media` | upload-by-id + send; size/stat checks |
 | `POST /internal/clear-thinking` | clear thinking/typing marker (OQ-7) |
-| `GET /health` | status, hasCredentials, phone_number_id present, window-tracking on |
+| `GET /health` | status, service, version, hasCredentials, phone_number_id present, window-tracking on |
 
 No agent-callable channel HTTP endpoints — agent reaches the channel only via C4 → `send.js` → `/internal/*`. `/webhook` is Meta-facing.
 
@@ -202,9 +203,9 @@ Keeping it clean: (1) handler keys off `value.metadata.phone_number_id` and drop
 | **C3 — Inbound → C4 envelope** | DM gate (owner auto-bind, dmPolicy, dmAllowFrom); escapeXml; `<current-message>` + `<replying-to>`; endpoint builder; quote; sendToC4; history + JSONL replay | **Substantive** |
 | **C4 — Outbound text + window guard** | `send.js`; `/internal/send`; **24h window state + guard + template fallback**; record-outgoing | **Substantive** |
 | **C5 — Media (pull + upload-by-id)** | media download (size caps, filename sanitize); `[MEDIA:...]` upload + `/internal/send-media` | **Substantive** |
-| **C6 — Template grammar + status receipts** | `[TEMPLATE:...]` → components; consume `statuses[]` (log, surface failed) | solo |
-| **C7 — Thinking indicator + health/doctor** | clear-thinking; `/health`; small `doctor` CLI | solo |
-| **C8 — Admin CLI + docs** | `admin.js` (show/set-owner/set-dm-policy/allow-list/set-window-template; config lock); README/SKILL/CHANGELOG | solo (partition the lock if hand-rolled) |
+| **C6 — Status receipts** | consume `statuses[]` (log sent/delivered/read; surface failed; no C4 forward) | solo |
+| **C7 — Doctor + read receipt + health** | read-only doctor CLI; mark-as-read receipt after access gate; `/health` service/version polish | solo |
+| **C8 — Admin CLI + docs** | `admin.js` (show/set-owner/set-dm-policy/allow-list/set-window-template/set-mark-read; config lock); README/SKILL/CHANGELOG | solo (partition the lock if hand-rolled) |
 
 Deferred to v1.1+: voice transcription, reactions, pairing, link-by-URL media.
 

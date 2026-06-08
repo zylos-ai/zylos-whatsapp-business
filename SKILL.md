@@ -95,3 +95,26 @@ subscribe the WABA to the `messages` field.
 pm2 status zylos-whatsapp-business
 pm2 restart zylos-whatsapp-business
 ```
+
+## Diagnostics
+
+Run read-only diagnostics. Secret values are never printed.
+
+```bash
+node ~/zylos/.claude/skills/whatsapp-business/scripts/doctor.js
+```
+
+## Admin
+
+Use the local admin CLI for DM policy and window-template changes. Mutations
+are serialized through the component config lock.
+
+```bash
+node ~/zylos/.claude/skills/whatsapp-business/scripts/admin.js show
+node ~/zylos/.claude/skills/whatsapp-business/scripts/admin.js set-owner 15551234567 "Ada Lovelace"
+node ~/zylos/.claude/skills/whatsapp-business/scripts/admin.js set-dm-policy allowlist
+node ~/zylos/.claude/skills/whatsapp-business/scripts/admin.js add-dm-allow 16660000000
+node ~/zylos/.claude/skills/whatsapp-business/scripts/admin.js list-dm-allow
+node ~/zylos/.claude/skills/whatsapp-business/scripts/admin.js set-window-template default_followup en_US
+node ~/zylos/.claude/skills/whatsapp-business/scripts/admin.js set-mark-read true
+```
