@@ -26,9 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   startup and after each save.
 
 ### Security (production-readiness review)
-- Data directories (`media/`, `logs/`, `history/`) and the `.backup/` tree are
-  created `0700` and chmod-repaired on install/upgrade (previously umask-default
-  0755 exposed directory listing of wa_ids / media ids to other local users).
+- `media/`, `logs/`, and the `.backup/` tree are created `0700` and
+  chmod-repaired on install/upgrade; the `history/` directory is created `0700`
+  by the runtime history store on first write/compact. (Previously umask-default
+  0755 exposed directory listing of wa_ids / media ids to other local users.)
 - Inbound media download follows redirects manually, re-validating each hop's
   host against the Meta allowlist before re-sending the bearer token, and fails
   closed off-allowlist (closes a bearer-token-exfil-on-redirect vector).
