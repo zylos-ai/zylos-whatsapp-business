@@ -155,6 +155,7 @@ function assertMetaMediaUrl(urlValue) {
 
 export async function downloadMedia(url, {
   credentials,
+  maxBytes = 0,
   fetchImpl = fetch
 } = {}) {
   const accessToken = requireCredential(credentials, 'access_token');
@@ -182,9 +183,60 @@ export async function downloadMedia(url, {
     if (!response.ok) {
       throw new Error(`Media download failed (${response.status})`);
     }
-    return Buffer.from(await response.arrayBuffer());
+    return readResponseBody(response, maxBytes);
   }
   throw new Error('Media download failed (too many redirects)');
+}
+
+async function readResponseBody(response, maxBytes = 0) {
+  const limit = Math.max(0, Number(maxBytes) || 0);
+  const contentLength = Number(response.headers?.get?.('content-length') || 0);
+  if (limit > 0 && contentLength > limit) {
+    const err = new Error('media_too_large');
+    err.code = 'media_too_large';
+    throw err;
+  }
+
+  if (!response.body) {
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (limit > 0 && buffer.length > limit) {
+      const err = new Error('media_too_large');
+      err.code = 'media_too_large';
+      throw err;
+    }
+    return buffer;
+  }
+
+  const chunks = [];
+  let total = 0;
+  const pushChunk = (chunk) => {
+    const buffer = Buffer.from(chunk);
+    total += buffer.length;
+    if (limit > 0 && total > limit) {
+      const err = new Error('media_too_large');
+      err.code = 'media_too_large';
+      throw err;
+    }
+    chunks.push(buffer);
+  };
+
+  if (typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        pushChunk(value);
+      }
+    } finally {
+      reader.releaseLock?.();
+    }
+  } else {
+    for await (const chunk of response.body) {
+      pushChunk(chunk);
+    }
+  }
+  return Buffer.concat(chunks, total);
 }
 
 export async function uploadMedia(buffer, mimeType, filename, {

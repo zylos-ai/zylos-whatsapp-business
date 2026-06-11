@@ -93,8 +93,27 @@ describe('config defaults and credentials', () => {
     expect(merged.window.track).toBe(false);
     expect(merged.window.defaultTemplateLang).toBe('en_US');
     expect(merged.message.context_messages).toBe(10);
+    expect(merged.media.inboundRetentionDays).toBe(7);
+    expect(merged.media.inboundMaxBytes).toBe(256 * 1024 * 1024);
     expect(merged).not.toHaveProperty('groupPolicy');
     expect(merged).not.toHaveProperty('groups');
+  });
+
+  it('normalizes inbound media retention controls', async () => {
+    const { mergeConfigWithDefaults } = await importConfig();
+
+    expect(mergeConfigWithDefaults({
+      media: { inboundRetentionDays: -1, inboundMaxBytes: 'bad' }
+    }).media).toEqual({
+      inboundRetentionDays: 0,
+      inboundMaxBytes: 256 * 1024 * 1024
+    });
+    expect(mergeConfigWithDefaults({
+      media: { inboundRetentionDays: '2', inboundMaxBytes: '1024' }
+    }).media).toEqual({
+      inboundRetentionDays: 2,
+      inboundMaxBytes: 1024
+    });
   });
 
   it('allows markReadOnInbound to be disabled explicitly', async () => {

@@ -16,6 +16,7 @@ import {
 import { createDeduper, startDedupPruneTimer } from './lib/dedup.js';
 import { createHistoryStore } from './lib/history.js';
 import { createInternalToken } from './lib/internal-token.js';
+import { cleanupInboundMedia } from './lib/media.js';
 import { createWindowStore } from './lib/window.js';
 import { createApp } from './routes.js';
 import http from 'node:http';
@@ -27,6 +28,7 @@ let shuttingDown = false;
 let config = null;
 let httpServer = null;
 let dedupPruneTimer = null;
+let windowStateStore = null;
 
 function missingCredentialNames(credentials) {
   return [
@@ -78,7 +80,15 @@ async function main() {
   const history = createHistoryStore();
   const replayedHistory = history.replay();
   console.log(`${LOG} Replayed ${replayedHistory} history entries.`);
-  const windowState = createWindowStore();
+  const mediaCleanup = cleanupInboundMedia({
+    maxAgeMs: Math.max(0, Number(config.media?.inboundRetentionDays) || 0) * 24 * 60 * 60 * 1000,
+    maxTotalBytes: Math.max(0, Number(config.media?.inboundMaxBytes) || 0)
+  });
+  if (mediaCleanup.removed > 0) {
+    console.log(`${LOG} Cleaned ${mediaCleanup.removed} inbound media file(s).`);
+  }
+  const windowState = createWindowStore({ persistDebounceMs: config.debounceMs });
+  windowStateStore = windowState;
   const replayedWindowEntries = windowState.load();
   console.log(`${LOG} Loaded ${replayedWindowEntries} active window entries.`);
   const internalToken = createInternalToken();
@@ -126,6 +136,7 @@ function shutdown(code = 0) {
     clearInterval(dedupPruneTimer);
     dedupPruneTimer = null;
   }
+  windowStateStore?.flush?.();
 
   const finish = () => process.exit(code);
   if (httpServer?.listening) {

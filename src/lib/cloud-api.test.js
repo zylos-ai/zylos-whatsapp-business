@@ -36,6 +36,20 @@ function bufferResponse(buffer, { ok = true, status = 200 } = {}) {
   };
 }
 
+function streamResponse(chunks, headers = {}) {
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: (name) => headers[String(name).toLowerCase()] || null },
+    body: new ReadableStream({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(Buffer.from(chunk));
+        controller.close();
+      }
+    })
+  };
+}
+
 describe('cloud-api', () => {
   it('sends text payloads with optional reply context and returns wamid', async () => {
     const calls = [];
@@ -191,6 +205,29 @@ describe('cloud-api', () => {
     // The bearer was sent only to the initial allowlisted host, never to the evil redirect target.
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe('https://lookaside.fbsbx.com/media/file');
+  });
+
+  it('rejects oversized media before reading when content-length exceeds the cap', async () => {
+    await expect(downloadMedia('https://lookaside.fbsbx.com/media/file', {
+      credentials,
+      maxBytes: 2,
+      fetchImpl: async () => streamResponse([Buffer.from('abc')], { 'content-length': '3' })
+    })).rejects.toMatchObject({ code: 'media_too_large' });
+  });
+
+  it('streams media with a running size cap', async () => {
+    const ok = await downloadMedia('https://lookaside.fbsbx.com/media/file', {
+      credentials,
+      maxBytes: 3,
+      fetchImpl: async () => streamResponse([Buffer.from('a'), Buffer.from('bc')])
+    });
+    expect(ok.toString('utf8')).toBe('abc');
+
+    await expect(downloadMedia('https://lookaside.fbsbx.com/media/file', {
+      credentials,
+      maxBytes: 2,
+      fetchImpl: async () => streamResponse([Buffer.from('a'), Buffer.from('bc')])
+    })).rejects.toMatchObject({ code: 'media_too_large' });
   });
 
   it('uploads media with multipart form data and sends image/document media messages', async () => {

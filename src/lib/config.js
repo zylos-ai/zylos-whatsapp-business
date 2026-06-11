@@ -43,6 +43,10 @@ export const DEFAULT_CONFIG = {
   message: {
     context_messages: 10
   },
+  media: {
+    inboundRetentionDays: 7,
+    inboundMaxBytes: 256 * 1024 * 1024
+  },
   debounceMs: 100
 };
 
@@ -202,6 +206,16 @@ export function mergeConfigWithDefaults(parsed = {}) {
     ...DEFAULT_CONFIG.message,
     ...(isPlainObject(merged.message) ? merged.message : {})
   };
+  merged.media = {
+    ...DEFAULT_CONFIG.media,
+    ...(isPlainObject(merged.media) ? merged.media : {})
+  };
+  merged.media.inboundRetentionDays = Number.isFinite(Number(merged.media.inboundRetentionDays))
+    ? Math.max(0, Number(merged.media.inboundRetentionDays))
+    : DEFAULT_CONFIG.media.inboundRetentionDays;
+  merged.media.inboundMaxBytes = Number.isFinite(Number(merged.media.inboundMaxBytes))
+    ? Math.max(0, Number(merged.media.inboundMaxBytes))
+    : DEFAULT_CONFIG.media.inboundMaxBytes;
   return merged;
 }
 

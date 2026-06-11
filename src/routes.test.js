@@ -657,6 +657,7 @@ describe('webhook routes', () => {
     const sent = [];
     const records = [];
     const saved = [];
+    const downloads = [];
     const history = {
       recordInbound(entry) {
         records.push(entry);
@@ -668,13 +669,20 @@ describe('webhook routes', () => {
     const c5App = createApp({
       deduper: createDeduper(),
       getCredentialsFn: () => credentials,
-      getConfigFn: () => ({ dmPolicy: 'open', owner: { bound: true, wa_id: 'owner', name: 'Owner' } }),
+      getConfigFn: () => ({
+        dmPolicy: 'open',
+        owner: { bound: true, wa_id: 'owner', name: 'Owner' },
+        media: { inboundRetentionDays: 2, inboundMaxBytes: 1234 }
+      }),
       history,
       isAllowedFn: () => ({ allowed: true, policy: 'open', reason: 'open' }),
       getMediaUrlFn: async () => ({ url: 'https://lookaside.fbsbx.com/media/1', mime_type: 'image/png', file_size: 3 }),
-      downloadMediaFn: async () => Buffer.from('abc'),
-      saveInboundMediaFn: (mediaId, mimeType, buffer) => {
-        saved.push({ mediaId, mimeType, buffer: buffer.toString('utf8') });
+      downloadMediaFn: async (url, opts) => {
+        downloads.push({ url, maxBytes: opts.maxBytes });
+        return Buffer.from('abc');
+      },
+      saveInboundMediaFn: (mediaId, mimeType, buffer, opts) => {
+        saved.push({ mediaId, mimeType, buffer: buffer.toString('utf8'), cleanupOptions: opts.cleanupOptions });
         return '/abs/media-1.png';
       },
       sendToC4Fn: (channel, endpoint, content) => sent.push({ channel, endpoint, content })
@@ -693,7 +701,13 @@ describe('webhook routes', () => {
       .expect(200);
 
     await flushAsyncProcessing();
-    expect(saved).toEqual([{ mediaId: 'media-1', mimeType: 'image/png', buffer: 'abc' }]);
+    expect(downloads).toEqual([{ url: 'https://lookaside.fbsbx.com/media/1', maxBytes: 5 * 1024 * 1024 }]);
+    expect(saved).toEqual([{
+      mediaId: 'media-1',
+      mimeType: 'image/png',
+      buffer: 'abc',
+      cleanupOptions: { maxAgeMs: 2 * 24 * 60 * 60 * 1000, maxTotalBytes: 1234 }
+    }]);
     expect(records).toEqual([{ wamid: 'wamid.image', from: '15551234567', text: 'caption <x>', ts: '1780900000' }]);
     expect(sent).toEqual([{
       channel: 'whatsapp-business',

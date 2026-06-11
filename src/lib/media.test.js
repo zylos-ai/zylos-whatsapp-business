@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   extensionForMime,
+  cleanupInboundMedia,
   isMediaTooLarge,
   outboundMediaFile,
   saveInboundMedia,
@@ -41,6 +42,32 @@ describe('media helpers', () => {
     expect(saved).toBe(path.join(tempRoot, 'media_1.png'));
     expect(fs.readFileSync(saved, 'utf8')).toBe('abc');
     expect(modeOf(saved)).toBe(0o600);
+    expect(modeOf(tempRoot)).toBe(0o700);
+  });
+
+  it('cleans inbound media by age and total byte quota', () => {
+    const now = Date.now();
+    const oldPath = path.join(tempRoot, 'old.bin');
+    const newerPath = path.join(tempRoot, 'newer.bin');
+    const newestPath = path.join(tempRoot, 'newest.bin');
+    fs.writeFileSync(oldPath, Buffer.alloc(4));
+    fs.writeFileSync(newerPath, Buffer.alloc(4));
+    fs.writeFileSync(newestPath, Buffer.alloc(4));
+    fs.utimesSync(oldPath, new Date(now - 10_000), new Date(now - 10_000));
+    fs.utimesSync(newerPath, new Date(now - 2_000), new Date(now - 2_000));
+    fs.utimesSync(newestPath, new Date(now - 1_000), new Date(now - 1_000));
+
+    const result = cleanupInboundMedia({
+      mediaDir: tempRoot,
+      maxAgeMs: 5_000,
+      maxTotalBytes: 4,
+      now: () => now
+    });
+
+    expect(result.removed).toBe(2);
+    expect(fs.existsSync(oldPath)).toBe(false);
+    expect(fs.existsSync(newerPath)).toBe(false);
+    expect(fs.existsSync(newestPath)).toBe(true);
   });
 
   it('enforces media size caps and outbound file basename', () => {
