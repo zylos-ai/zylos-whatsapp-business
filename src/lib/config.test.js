@@ -103,6 +103,14 @@ describe('config defaults and credentials', () => {
     expect(mergeConfigWithDefaults({ markReadOnInbound: false }).markReadOnInbound).toBe(false);
   });
 
+  it('normalizes config reload debounce from config', async () => {
+    const { configReloadDebounceMs, mergeConfigWithDefaults } = await importConfig();
+
+    expect(configReloadDebounceMs(mergeConfigWithDefaults({ debounceMs: 250 }))).toBe(250);
+    expect(configReloadDebounceMs(mergeConfigWithDefaults({ debounceMs: -5 }))).toBe(0);
+    expect(configReloadDebounceMs(mergeConfigWithDefaults({ debounceMs: 'bad' }))).toBe(100);
+  });
+
   it('uses process.env as fallback for missing credential values', async () => {
     process.env.WAB_PHONE_NUMBER_ID = 'phone-1';
     process.env.WAB_ACCESS_TOKEN = 'token-1';
