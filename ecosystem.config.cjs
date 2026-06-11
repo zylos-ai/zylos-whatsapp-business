@@ -10,6 +10,7 @@ module.exports = {
       NODE_ENV: 'production'
     },
     autorestart: true,
+    stop_exit_codes: [0],
     max_restarts: 10,
     min_uptime: '10s',
     restart_delay: 5000,

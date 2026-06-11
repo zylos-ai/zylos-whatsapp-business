@@ -2,10 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const require = createRequire(import.meta.url);
 
 let tempRoot;
 
@@ -109,5 +111,16 @@ describe('post-upgrade hook', () => {
 
     expect(fs.statSync(configPath()).mtimeMs).toBe(before);
     expect(modeOf(configPath())).toBe(0o600);
+  });
+});
+
+describe('PM2 ecosystem config', () => {
+  it('parks clean disabled exits instead of autorestarting them', () => {
+    const ecosystem = require(path.join(repoRoot, 'ecosystem.config.cjs'));
+    const app = ecosystem.apps.find(entry => entry.name === 'zylos-whatsapp-business');
+
+    expect(app).toBeTruthy();
+    expect(app.autorestart).toBe(true);
+    expect(app.stop_exit_codes).toEqual([0]);
   });
 });

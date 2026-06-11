@@ -67,7 +67,7 @@ async function main() {
 
   if (!config.enabled) {
     console.log(`${LOG} Component disabled in config, exiting.`);
-    return;
+    process.exit(0);
   }
 
   checkCredentialPresence();

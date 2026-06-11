@@ -43,7 +43,7 @@ export const DEFAULT_CONFIG = {
   message: {
     context_messages: 10
   },
-  debounceMs: 0
+  debounceMs: 100
 };
 
 let config = null;
@@ -228,6 +228,11 @@ export function getConfig() {
   return config;
 }
 
+export function configReloadDebounceMs(cfg = config) {
+  const value = Number(cfg?.debounceMs);
+  return Number.isFinite(value) ? Math.max(0, value) : DEFAULT_CONFIG.debounceMs;
+}
+
 export function saveConfig(newConfig) {
   let release = null;
   try {
@@ -265,7 +270,7 @@ export function watchConfig(onChange) {
       console.log('[whatsapp-business] Config file changed, reloading...');
       loadConfig();
       if (onChange) onChange(config);
-    }, 100);
+    }, configReloadDebounceMs(config));
   };
 
   configWatcherActive = true;
