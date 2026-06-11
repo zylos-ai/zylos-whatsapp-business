@@ -35,20 +35,25 @@ Single file, secrets + runtime together. `credentials` sub-object groups secrets
   "webhook_path": "/whatsapp-business/webhook",  // external; internal route served at "/webhook"
 
   "owner": { "bound": false, "wa_id": "", "name": "" },   // wa_id = E.164 phone (no '+')
-  "dmPolicy": "owner",                // open | allowlist | owner  (pairing deferred to v1.1)
+  "dmPolicy": "owner",                // open | allowlist | owner  (pairing deferred to v1.1). TOFU: in 'owner' mode w/ no owner bound, the FIRST signed inbound (i.e. a real WA user, since delivery is HMAC-gated) auto-binds as owner — bind promptly after going live.
   "dmAllowFrom": [],
   "markReadOnInbound": true,
-  "dmWelcomeMessage": "",
-  "dmDisabledMessage": "Sorry, I'm not available for messages right now.",
+  "dmWelcomeMessage": "",              // RESERVED — not yet wired into runtime (no welcome send in v0.1.0)
+  "dmDisabledMessage": "Sorry, I'm not available for messages right now.",  // RESERVED — not yet wired
 
   "window": {                         // 24h customer-service window
-    "track": true,
+    "track": true,                    // NOTE: v0.1.0 always records/guards the window; the flag is surfaced in /health but does not yet disable tracking
     "defaultTemplate": "",
     "defaultTemplateLang": "en_US"
   },
 
+  "media": {                          // inbound media retention (cleaned at startup + after each save)
+    "inboundRetentionDays": 7,        // delete saved inbound media older than this (0 = no age limit)
+    "inboundMaxBytes": 268435456      // evict oldest saved inbound media past this total (0 = no quota)
+  },
+
   "message": { "context_messages": 10 },
-  "debounceMs": 0
+  "debounceMs": 100                   // config-watcher reload debounce (ms) — coalesces atomic-save fs events; explicit 0 = reload per event
 }
 ```
 
@@ -123,7 +128,7 @@ Per message: `from`, `id` (wamid), `timestamp`, `type`, type-specific body. `con
 | `location`/`contacts`/`sticker` | deferred | log + skip `[unsupported: <type>]` |
 | `statuses[]` (receipts) | partial | consume sent/delivered/read/failed; v1 logs only (don't forward as messages) |
 
-**Self-loop guard:** WhatsApp doesn't echo bot outbound as inbound `messages[]` (only via `statuses[]`); still drop any `from` == our own number defensively. **Dedup** by wamid w/ TTL (Meta re-delivers on timeout).
+**Self-loop guard:** WhatsApp doesn't echo bot outbound as inbound `messages[]` (only via `statuses[]`), so v0.1.0 relies on that platform behavior and does **not** add a defensive `from == own number` drop (a `from == phone_number_id` drop is a possible future hardening if Meta ever changes this). **Dedup** by wamid w/ TTL (Meta re-delivers on timeout); dedup runs pre-auth so retries are suppressed regardless of sender policy.
 
 ## 3. Inbound → C4 envelope
 
@@ -152,7 +157,7 @@ Mirrors ms-teams `send.js`: parse endpoint → read internal token → POST `/in
 | plain text | `type:"text"`, chunked at ~4096; reply context on first chunk |
 | `[MEDIA:image]<path>` | upload → media id → `type:"image"`, `image.id` |
 | `[MEDIA:file]<path>` | → `type:"document"`, `document.id` (+ filename) |
-| `[LINK]<url>` | text body w/ URL (WhatsApp auto-previews) |
+| `[LINK]<url>` | _deferred (OQ-5, not in v0.1.0)_ — send a URL as plain text; WhatsApp auto-previews. No `[LINK]` marker is parsed. |
 | reply/quote | if endpoint has `msg:<wamid>` → `context:{ message_id }` (native quoted reply) |
 | `[SKIP]` | suppress + clear thinking |
 
@@ -185,7 +190,7 @@ Localhost-bound, guarded by `X-Internal-Token` (random per-process, `DATA_DIR/.i
 No agent-callable channel HTTP endpoints — agent reaches the channel only via C4 → `send.js` → `/internal/*`. `/webhook` is Meta-facing.
 
 ## 6. Lifecycle
-PM2 `zylos-whatsapp-business`, `min_uptime:'10s'`, port-bind w/ bounded retry, graceful shutdown (watcher + dedup interval + window-state flush + close). Hooks idempotent/non-interactive: `configure` (stdin JSON → merge → atomic write), `post-install` (dirs + default config + next-steps: set creds, register webhook URL+verify_token in Meta, subscribe WABA to `messages` field), `pre-upgrade` (backup config+window-state), `post-upgrade` (migration only, no restart). `preserve`: config.json, window-state.json, history, logs.
+PM2 `zylos-whatsapp-business`, `autorestart:true` + `stop_exit_codes:[0]` (a deliberate `enabled=false` exits 0 and PM2 parks it as `waiting restart` without relaunching — re-enable with `enabled=true` + `pm2 start`), `min_uptime:'10s'`, port-bind w/ bounded retry, graceful shutdown (watcher + dedup interval + debounced window-state flush + close). `media/`, `logs/`, and the `.backup/` tree are created `0700` and chmod-repaired by install/upgrade; `history/` is created/chmod'd `0700` by the runtime history store on first write/compact. Hooks idempotent/non-interactive: `configure` (stdin JSON → merge → atomic write), `post-install` (dirs + default config + next-steps: set creds, register webhook URL+verify_token in Meta, subscribe WABA to `messages` field), `pre-upgrade` (backup config+window-state), `post-upgrade` (migration + dir-mode repair, no restart). `preserve`: config.json, window-state.json, history, media, logs.
 
 ## 7. Routing-clean seam (critical)
 The component exposes **one webhook** that parses the **standard Cloud API payload** and makes **no assumption about how it arrived**:
