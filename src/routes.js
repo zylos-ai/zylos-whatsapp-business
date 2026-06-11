@@ -87,6 +87,11 @@ export function extractWebhookMessages(body, credentials, deduper) {
         if (!id) continue;
 
         const from = String(message?.from || '');
+        // Dedup runs here, pre-auth, intentionally: Meta retries the SAME wamid
+        // on a missed 200, so retry-suppression must happen regardless of the
+        // sender's access policy. There's no cache-poisoning risk — wamids are
+        // assigned by WhatsApp (a sender can't choose a future legit id) and
+        // injecting one would require forging the HMAC webhook signature.
         if (deduper.isDuplicate(id)) {
           continue;
         }
@@ -192,14 +197,18 @@ export async function handleInboundMessage(event, {
   const profileName = event?.contactName || waId;
   const type = String(message.type || 'unknown');
 
-  windowState?.recordInbound?.(waId, webhookTimestampToMs(message.timestamp));
-
   const cfg = getConfigFn();
   const gate = isAllowedFn(waId, profileName, { cfg });
   if (!gate.allowed) {
     console.log(`${LOG} Dropping DM from non-allowed sender ${waId} (dmPolicy=${gate.policy}, reason=${gate.reason})`);
     return;
   }
+
+  // Open/extend the 24h window only AFTER the access gate passes. Recording it
+  // before the gate let a non-allowed sender open a window, which could make a
+  // later (un-blocked / proactive) send to that wa_id go free-form. No effect
+  // for allowed senders; just closes that ordering gap.
+  windowState?.recordInbound?.(waId, webhookTimestampToMs(message.timestamp));
   scheduleMarkRead(wamid, {
     enabled: cfg.markReadOnInbound === true,
     getCredentialsFn,

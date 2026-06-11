@@ -15,7 +15,13 @@ const backupDir = path.join(BACKUP_ROOT, new Date().toISOString().replace(/[:.]/
 function backupIfPresent(fileName) {
   const source = path.join(DATA_DIR, fileName);
   if (!fs.existsSync(source)) return false;
-  fs.mkdirSync(backupDir, { recursive: true });
+  // 0700 on the backup tree: copyFileSync preserves the source's 0600 on the
+  // copied config.json, but the timestamped dirs would otherwise be 0755 and
+  // expose backup existence/names. mkdir mode is umask-masked, so chmod after.
+  fs.mkdirSync(BACKUP_ROOT, { recursive: true, mode: 0o700 });
+  fs.chmodSync(BACKUP_ROOT, 0o700);
+  fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(backupDir, 0o700);
   fs.copyFileSync(source, path.join(backupDir, fileName));
   return true;
 }

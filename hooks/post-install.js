@@ -19,9 +19,15 @@ import { writeJsonAtomic } from '../src/lib/atomic-write.js';
 console.log('[post-install] Running whatsapp-business setup...\n');
 
 console.log('Creating subdirectories...');
-fs.mkdirSync(DATA_DIR, { recursive: true });
-fs.mkdirSync(path.join(DATA_DIR, 'media'), { recursive: true });
-fs.mkdirSync(path.join(DATA_DIR, 'logs'), { recursive: true });
+// 0700: the data dir holds secret-bearing config + per-user message history +
+// media (wa_ids, media ids). Files are written 0600, but without an explicit
+// dir mode the umask (022 here) leaves dirs 0755 — world-traversable/listable.
+// Force 0700 on create AND chmod-repair existing dirs so an upgrade tightens a
+// previously-loose install.
+for (const dir of [DATA_DIR, path.join(DATA_DIR, 'media'), path.join(DATA_DIR, 'logs')]) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(dir, 0o700);
+}
 console.log('  - media/');
 console.log('  - logs/');
 

@@ -79,6 +79,10 @@ describe('post-install hook', () => {
     expect(first.status, first.stderr).toBe(0);
     expect(fs.existsSync(path.join(componentDir(), 'media'))).toBe(true);
     expect(fs.existsSync(path.join(componentDir(), 'logs'))).toBe(true);
+    // VS1: data dir + subdirs must be 0700 (hold secret config + wa_ids + media).
+    expect(modeOf(componentDir())).toBe(0o700);
+    expect(modeOf(path.join(componentDir(), 'media'))).toBe(0o700);
+    expect(modeOf(path.join(componentDir(), 'logs'))).toBe(0o700);
     expect(readConfig()).toMatchObject({
       enabled: true,
       port: 3987,
@@ -111,6 +115,20 @@ describe('post-upgrade hook', () => {
 
     expect(fs.statSync(configPath()).mtimeMs).toBe(before);
     expect(modeOf(configPath())).toBe(0o600);
+  });
+
+  it('repairs a loose (0755) data dir to 0700 on upgrade', () => {
+    const install = runHook('post-install.js');
+    expect(install.status, install.stderr).toBe(0);
+    // Simulate a pre-fix install whose dirs were created world-traversable.
+    fs.chmodSync(componentDir(), 0o755);
+    fs.chmodSync(path.join(componentDir(), 'media'), 0o755);
+    expect(modeOf(componentDir())).toBe(0o755);
+
+    const upgrade = runHook('post-upgrade.js');
+    expect(upgrade.status, upgrade.stderr).toBe(0);
+    expect(modeOf(componentDir())).toBe(0o700);
+    expect(modeOf(path.join(componentDir(), 'media'))).toBe(0o700);
   });
 });
 
