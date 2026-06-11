@@ -158,16 +158,33 @@ export async function downloadMedia(url, {
   fetchImpl = fetch
 } = {}) {
   const accessToken = requireCredential(credentials, 'access_token');
-  assertMetaMediaUrl(url);
-  const response = await fetchImpl(String(url), {
-    method: 'GET',
-    headers: { Authorization: `Bearer ${accessToken}` },
-    signal: AbortSignal.timeout(30000)
-  });
-  if (!response.ok) {
-    throw new Error(`Media download failed (${response.status})`);
+  let target = String(url);
+  assertMetaMediaUrl(target);
+  // Follow redirects manually, re-validating each hop's host against the Meta
+  // allowlist BEFORE re-sending the bearer token. fetch's default
+  // redirect:'follow' would resend `Authorization` to a redirected host without
+  // re-checking the allowlist — a token-exfiltration vector if a Meta URL ever
+  // 3xx'd off-domain. Off-allowlist redirects fail closed here.
+  for (let hop = 0; hop < 3; hop += 1) {
+    const response = await fetchImpl(target, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${accessToken}` },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(30000)
+    });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers?.get?.('location');
+      if (!location) throw new Error('Media download failed (redirect without location)');
+      target = new URL(location, target).toString();
+      assertMetaMediaUrl(target);
+      continue;
+    }
+    if (!response.ok) {
+      throw new Error(`Media download failed (${response.status})`);
+    }
+    return Buffer.from(await response.arrayBuffer());
   }
-  return Buffer.from(await response.arrayBuffer());
+  throw new Error('Media download failed (too many redirects)');
 }
 
 export async function uploadMedia(buffer, mimeType, filename, {

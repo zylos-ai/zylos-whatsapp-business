@@ -158,6 +158,41 @@ describe('cloud-api', () => {
     })).rejects.toThrow('invalid_media_url_host');
   });
 
+  it('follows a redirect to an allowlisted Meta host and re-sends the bearer', async () => {
+    const calls = [];
+    const fetchImpl = async (url, opts) => {
+      calls.push({ url, redirect: opts.redirect, auth: opts.headers.Authorization });
+      if (calls.length === 1) {
+        return {
+          status: 302,
+          headers: { get: (h) => (h === 'location' ? 'https://lookaside.fbsbx.com/redirected' : null) }
+        };
+      }
+      return bufferResponse(Buffer.from('redirected-bytes'));
+    };
+    const buffer = await downloadMedia('https://lookaside.fbsbx.com/media/file', { credentials, fetchImpl });
+    expect(buffer.toString('utf8')).toBe('redirected-bytes');
+    expect(calls[0].redirect).toBe('manual'); // never auto-follows
+    expect(calls[1].url).toBe('https://lookaside.fbsbx.com/redirected');
+    expect(calls[1].auth).toBe('Bearer access-token');
+  });
+
+  it('fails closed (no bearer leak) when a media redirect points off the Meta allowlist', async () => {
+    const calls = [];
+    const fetchImpl = async (url, opts) => {
+      calls.push({ url, auth: opts.headers.Authorization });
+      return {
+        status: 302,
+        headers: { get: (h) => (h === 'location' ? 'https://evil.example.com/steal' : null) }
+      };
+    };
+    await expect(downloadMedia('https://lookaside.fbsbx.com/media/file', { credentials, fetchImpl }))
+      .rejects.toThrow('invalid_media_url_host');
+    // The bearer was sent only to the initial allowlisted host, never to the evil redirect target.
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe('https://lookaside.fbsbx.com/media/file');
+  });
+
   it('uploads media with multipart form data and sends image/document media messages', async () => {
     const calls = [];
     const fetchImpl = async (url, options) => {

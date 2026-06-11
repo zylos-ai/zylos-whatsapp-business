@@ -519,6 +519,38 @@ describe('webhook routes', () => {
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('Failed to mark inbound message read id=wamid.readfail'));
   });
 
+  it('does not open the 24h window for a blocked sender, but does for an allowed one', async () => {
+    const windowOpens = [];
+    const windowState = {
+      recordInbound(waId) { windowOpens.push(waId); },
+      isWithinWindow: () => true
+    };
+    const history = { recordInbound() {}, getByWamid() { return null; } };
+    const makeApp = (allowed) => createApp({
+      deduper: createDeduper(),
+      getCredentialsFn: () => credentials,
+      getConfigFn: () => ({ dmPolicy: 'owner', owner: { bound: true, wa_id: 'owner', name: 'Owner' } }),
+      history,
+      windowState,
+      isAllowedFn: () => ({ allowed, policy: 'owner', reason: allowed ? 'owner' : 'blocked' }),
+      sendToC4Fn: () => {}
+    });
+
+    const blockedRaw = JSON.stringify(payload({ id: 'wamid.blocked' }));
+    await request(makeApp(false))
+      .post('/webhook').set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', sign(blockedRaw)).send(blockedRaw).expect(200);
+    await flushAsyncProcessing();
+    expect(windowOpens).toEqual([]); // VS4: window NOT opened pre-auth for blocked sender
+
+    const allowedRaw = JSON.stringify(payload({ id: 'wamid.allowed' }));
+    await request(makeApp(true))
+      .post('/webhook').set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', sign(allowedRaw)).send(allowedRaw).expect(200);
+    await flushAsyncProcessing();
+    expect(windowOpens).toEqual(['15551234567']); // opened only after the gate passed
+  });
+
   it('default handler drops blocked DMs without recording or forwarding', async () => {
     const sent = [];
     const records = [];

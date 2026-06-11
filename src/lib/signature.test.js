@@ -26,4 +26,13 @@ describe('signature verification', () => {
     expect(verifyHubToken('short', 'verify-token')).toBe(false);
     expect(verifyHubToken('', 'verify-token')).toBe(false);
   });
+
+  it('matches verify tokens of differing lengths correctly (no length-based shortcut)', () => {
+    // After the timing fix both sides are hashed to a fixed 32-byte digest, so a
+    // length difference no longer short-circuits — correctness must still hold.
+    expect(verifyHubToken('a', 'a')).toBe(true);
+    expect(verifyHubToken('a'.repeat(200), 'a'.repeat(200))).toBe(true);
+    expect(verifyHubToken('a'.repeat(199), 'a'.repeat(200))).toBe(false);
+    expect(verifyHubToken('correct-horse', 'battery-staple')).toBe(false);
+  });
 });
