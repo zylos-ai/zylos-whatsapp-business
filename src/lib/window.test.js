@@ -56,4 +56,15 @@ describe('window store', () => {
     expect(store.load()).toBe(0);
     expect(store.size()).toBe(0);
   });
+
+  it('debounces persistence and flushes pending state on demand', async () => {
+    const now = 200_000_000;
+    const store = createWindowStore({ filePath, now: () => now, persistDebounceMs: 10_000 });
+
+    store.recordInbound('1555', now - 1000);
+    expect(fs.existsSync(filePath)).toBe(false);
+
+    store.flush();
+    expect(JSON.parse(fs.readFileSync(filePath, 'utf8'))).toEqual({ 1555: now - 1000 });
+  });
 });

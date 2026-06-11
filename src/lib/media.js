@@ -4,6 +4,9 @@ import { DATA_DIR } from './config.js';
 
 export const MEDIA_DIR = path.join(DATA_DIR, 'media');
 export const MEDIA_FILE_MODE = 0o600;
+export const MEDIA_DIR_MODE = 0o700;
+export const DEFAULT_INBOUND_MEDIA_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+export const DEFAULT_INBOUND_MEDIA_MAX_BYTES = 256 * 1024 * 1024;
 
 export const MEDIA_SIZE_LIMITS = {
   image: 5 * 1024 * 1024,
@@ -58,13 +61,77 @@ export function sanitizeMediaId(mediaId) {
 }
 
 export function saveInboundMedia(mediaId, mimeType, buffer, {
-  mediaDir = MEDIA_DIR
+  mediaDir = MEDIA_DIR,
+  cleanupOptions = {}
 } = {}) {
-  fs.mkdirSync(mediaDir, { recursive: true });
+  fs.mkdirSync(mediaDir, { recursive: true, mode: MEDIA_DIR_MODE });
+  fs.chmodSync(mediaDir, MEDIA_DIR_MODE);
   const filePath = path.join(mediaDir, `${sanitizeMediaId(mediaId)}${extensionForMime(mimeType)}`);
   fs.writeFileSync(filePath, buffer, { mode: MEDIA_FILE_MODE });
   fs.chmodSync(filePath, MEDIA_FILE_MODE);
+  cleanupInboundMedia({ mediaDir, ...cleanupOptions, preserve: new Set([filePath]) });
   return filePath;
+}
+
+export function cleanupInboundMedia({
+  mediaDir = MEDIA_DIR,
+  maxAgeMs = DEFAULT_INBOUND_MEDIA_RETENTION_MS,
+  maxTotalBytes = DEFAULT_INBOUND_MEDIA_MAX_BYTES,
+  now = () => Date.now(),
+  preserve = new Set()
+} = {}) {
+  if (!fs.existsSync(mediaDir)) return { removed: 0, bytesRemoved: 0, remainingBytes: 0 };
+  const preserved = new Set([...preserve].map(filePath => path.resolve(String(filePath))));
+  const files = [];
+  for (const dirent of fs.readdirSync(mediaDir, { withFileTypes: true })) {
+    if (!dirent.isFile()) continue;
+    const filePath = path.join(mediaDir, dirent.name);
+    const resolved = path.resolve(filePath);
+    let stat;
+    try {
+      stat = fs.statSync(filePath);
+    } catch {
+      continue;
+    }
+    files.push({ path: filePath, resolved, size: stat.size, mtimeMs: stat.mtimeMs });
+  }
+
+  let removed = 0;
+  let bytesRemoved = 0;
+  const removeFile = (file) => {
+    if (preserved.has(file.resolved)) return false;
+    try {
+      fs.unlinkSync(file.path);
+      removed += 1;
+      bytesRemoved += file.size;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const ageLimit = Math.max(0, Number(maxAgeMs) || 0);
+  const currentTime = now();
+  const survivors = [];
+  for (const file of files) {
+    if (ageLimit > 0 && currentTime - file.mtimeMs > ageLimit && removeFile(file)) {
+      continue;
+    }
+    survivors.push(file);
+  }
+
+  let remainingBytes = survivors
+    .filter(file => !removed || fs.existsSync(file.path))
+    .reduce((sum, file) => sum + file.size, 0);
+  const byteLimit = Math.max(0, Number(maxTotalBytes) || 0);
+  if (byteLimit > 0 && remainingBytes > byteLimit) {
+    for (const file of survivors.sort((a, b) => a.mtimeMs - b.mtimeMs)) {
+      if (remainingBytes <= byteLimit) break;
+      if (removeFile(file)) remainingBytes -= file.size;
+    }
+  }
+
+  return { removed, bytesRemoved, remainingBytes };
 }
 
 export function outboundMediaFile(filePath, kind) {

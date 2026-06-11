@@ -65,4 +65,37 @@ describe('history store', () => {
     expect(history.size('1555')).toBe(1);
     expect(fs.readFileSync(historyPath, 'utf8').trim().split('\n')).toHaveLength(1);
   });
+
+  it('compacts JSONL to bounded in-memory entries after replay', () => {
+    fs.writeFileSync(historyPath, [
+      JSON.stringify({ direction: 'in', wamid: 'wamid.1', wa_id: '1555', from: '1555', text: 'old', ts: '1' }),
+      JSON.stringify({ direction: 'in', wamid: 'wamid.2', wa_id: '1555', from: '1555', text: 'new', ts: '2' }),
+      JSON.stringify({ direction: 'in', wamid: 'wamid.3', wa_id: '1666', from: '1666', text: 'other', ts: '3' }),
+      '{bad json',
+      ''
+    ].join('\n'));
+
+    const history = createHistoryStore({ filePath: historyPath, maxEntriesPerWaId: 1, compactMaxBytes: 1 });
+    expect(history.replay()).toBe(3);
+
+    const persisted = fs.readFileSync(historyPath, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    expect(persisted.map(entry => entry.wamid)).toEqual(['wamid.2', 'wamid.3']);
+    expect(history.getByWamid('wamid.1', '1555')).toBeNull();
+    expect(history.getByWamid('wamid.2', '1555')?.text).toBe('new');
+  });
+
+  it('periodically compacts append-only history', () => {
+    const history = createHistoryStore({
+      filePath: historyPath,
+      maxEntriesPerWaId: 1,
+      compactEveryAppends: 2,
+      compactMaxBytes: 0
+    });
+
+    history.recordInbound({ wamid: 'wamid.1', from: '1555', text: 'old', ts: '1' });
+    history.recordInbound({ wamid: 'wamid.2', from: '1555', text: 'new', ts: '2' });
+
+    const persisted = fs.readFileSync(historyPath, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    expect(persisted.map(entry => entry.wamid)).toEqual(['wamid.2']);
+  });
 });

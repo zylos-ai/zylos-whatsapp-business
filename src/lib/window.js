@@ -19,16 +19,39 @@ function normalizeTimestamp(value) {
 
 export function createWindowStore({
   filePath = WINDOW_STATE_PATH,
-  now = () => Date.now()
+  now = () => Date.now(),
+  persistDebounceMs = 0
 } = {}) {
   const lastInboundAt = new Map();
+  let persistTimer = null;
+  let dirty = false;
 
-  function persist() {
+  function persistNow() {
+    if (persistTimer) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    dirty = false;
     const data = {};
     for (const [waId, tsMs] of lastInboundAt) {
       data[waId] = tsMs;
     }
     writeJsonAtomic(filePath, data, WINDOW_STATE_MODE);
+  }
+
+  function schedulePersist() {
+    dirty = true;
+    const delay = Math.max(0, Number(persistDebounceMs) || 0);
+    if (delay === 0) {
+      persistNow();
+      return;
+    }
+    if (persistTimer) return;
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      if (dirty) persistNow();
+    }, delay);
+    persistTimer.unref?.();
   }
 
   function prune(currentTime = now()) {
@@ -52,7 +75,7 @@ export function createWindowStore({
           lastInboundAt.set(normalizedWaId, normalizedTs);
         }
       }
-      persist();
+      persistNow();
       return lastInboundAt.size;
     } catch {
       lastInboundAt.clear();
@@ -65,7 +88,7 @@ export function createWindowStore({
     if (!normalizedWaId) return false;
     lastInboundAt.set(normalizedWaId, normalizeTimestamp(tsMs));
     prune();
-    persist();
+    schedulePersist();
     return true;
   }
 
@@ -81,10 +104,15 @@ export function createWindowStore({
     return lastInboundAt.size;
   }
 
+  function flush() {
+    if (dirty || persistTimer) persistNow();
+  }
+
   return {
     load,
     recordInbound,
     isWithinWindow,
+    flush,
     size
   };
 }

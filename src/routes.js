@@ -14,6 +14,7 @@ import { buildEndpoint, buildEnvelope, parseEndpoint } from './lib/format.js';
 import { verifyInternalToken } from './lib/internal-token.js';
 import {
   isMediaTooLarge,
+  mediaLimit,
   outboundMediaFile,
   saveInboundMedia
 } from './lib/media.js';
@@ -67,6 +68,13 @@ function mediaPlaceholder(message, type) {
 function mediaCaptionOrPlaceholder(message, type) {
   const payload = mediaPayload(message, type);
   return String(payload.caption || mediaPlaceholder(message, type));
+}
+
+export function inboundMediaCleanupOptions(cfg) {
+  return {
+    maxAgeMs: Math.max(0, Number(cfg?.media?.inboundRetentionDays) || 0) * 24 * 60 * 60 * 1000,
+    maxTotalBytes: Math.max(0, Number(cfg?.media?.inboundMaxBytes) || 0)
+  };
 }
 
 export function extractWebhookMessages(body, credentials, deduper) {
@@ -236,12 +244,14 @@ export async function handleInboundMessage(event, {
           console.log(`${LOG} Skipping inbound ${type} media id=${mediaId}: metadata size too large`);
           currentText = `${currentText} [${type} too large]`;
         } else {
-          const buffer = await downloadMediaFn(metadata.url, { credentials });
+          const buffer = await downloadMediaFn(metadata.url, { credentials, maxBytes: mediaLimit(type) });
           if (isMediaTooLarge(type, buffer.length)) {
             console.log(`${LOG} Skipping inbound ${type} media id=${mediaId}: downloaded size too large`);
             currentText = `${currentText} [${type} too large]`;
           } else {
-            filePath = saveInboundMediaFn(mediaId, metadata.mime_type || payload.mime_type, buffer);
+            filePath = saveInboundMediaFn(mediaId, metadata.mime_type || payload.mime_type, buffer, {
+              cleanupOptions: inboundMediaCleanupOptions(cfg)
+            });
           }
         }
       } catch (err) {

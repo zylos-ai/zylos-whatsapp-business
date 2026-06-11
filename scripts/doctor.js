@@ -4,9 +4,11 @@
  */
 
 import path from 'node:path';
+import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   CONFIG_PATH,
+  DATA_DIR,
   DEFAULT_CONFIG,
   getConfig,
   getCredentials
@@ -22,6 +24,7 @@ const CREDENTIAL_FIELDS = [
   ['verify_token', 'WAB_VERIFY_TOKEN'],
   ['graph_version', 'WAB_GRAPH_VERSION']
 ];
+const LOG_WARN_BYTES = 10 * 1024 * 1024;
 
 function lineWriter(output) {
   return line => output.push(line);
@@ -52,6 +55,24 @@ export function expectedWebhookUrl(cfg, env = process.env) {
     : `https://${rawDomain}`;
   const webhookPath = String(cfg.webhook_path || DEFAULT_CONFIG.webhook_path);
   return `${origin}${webhookPath.startsWith('/') ? webhookPath : `/${webhookPath}`}`;
+}
+
+export function logStatusLines({
+  logDir = path.join(DATA_DIR, 'logs'),
+  warnBytes = LOG_WARN_BYTES
+} = {}) {
+  return ['out.log', 'error.log'].map((name) => {
+    const filePath = path.join(logDir, name);
+    let size = 0;
+    try {
+      size = fs.statSync(filePath).size;
+    } catch {
+      size = 0;
+    }
+    const mib = (size / 1024 / 1024).toFixed(1);
+    const status = size > warnBytes ? 'warning: exceeds 10 MiB, configure PM2 log rotation' : 'ok';
+    return `  - ${name}: ${mib} MiB (${status})`;
+  });
 }
 
 export async function runDoctor({
@@ -86,6 +107,12 @@ export async function runDoctor({
   write(`Expected webhook URL: ${expectedWebhookUrl(cfg, env)}`);
   write('Meta setup reminder: register the configured verify_token in Meta and subscribe to the messages field.');
   write('PM2 hint: check service state with `pm2 status zylos-whatsapp-business`.');
+  write('');
+  write('PM2 logs:');
+  for (const line of logStatusLines()) {
+    write(line);
+  }
+  write('PM2 log rotation hint: install/configure pm2-logrotate and set pm2-logrotate:max_size 10M.');
   return 0;
 }
 
