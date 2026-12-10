@@ -1,6 +1,6 @@
 ---
 name: whatsapp-business
-version: 0.1.0
+version: 0.1.1
 description: >-
   Official WhatsApp Business Cloud API communication channel for Zylos agents.
   Use when replying to WhatsApp Business DMs, configuring Cloud API credentials,
