@@ -1,5 +1,11 @@
-import { Readable } from 'node:stream';
-import { describe, expect, it } from 'vitest';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { main, parseMediaMarker, parseTemplateMarker, sendContent, splitText } from './send.js';
 
 const config = { enabled: true, port: 3987 };
@@ -15,9 +21,108 @@ function response(body, { ok = true, status = 200 } = {}) {
   };
 }
 
-function stdinFrom(text) {
-  return Readable.from([text]);
-}
+describe('scripts/send.js CLI', () => {
+  const script = fileURLToPath(new URL('./send.js', import.meta.url));
+  const endpoint = '1555|type:dm|msg:wamid.in';
+  const requests = [];
+  let testHome;
+  let server;
+
+  beforeAll(async () => {
+    testHome = await mkdtemp(path.join(tmpdir(), 'wab-send-test-'));
+    server = createServer(async (req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      for await (const chunk of req) body += chunk;
+      requests.push({ url: req.url, body: JSON.parse(body) });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    }).listen(0, '127.0.0.1');
+    await once(server, 'listening');
+
+    const dataDir = path.join(testHome, 'zylos/components/whatsapp-business');
+    await mkdir(dataDir, { recursive: true });
+    await writeFile(path.join(dataDir, 'config.json'), JSON.stringify({ port: server.address().port }));
+    await writeFile(path.join(dataDir, '.internal-token'), internalToken);
+  });
+
+  beforeEach(() => {
+    requests.length = 0;
+  });
+
+  afterAll(async () => {
+    if (server) await new Promise(resolve => server.close(resolve));
+    if (testHome) await rm(testHome, { recursive: true, force: true });
+  });
+
+  function runSend(args, stdin) {
+    return new Promise(resolve => {
+      const child = execFile(process.execPath, [script, endpoint, ...args], {
+        env: { ...process.env, HOME: testHome },
+        timeout: 3000
+      }, (error, _stdout, stderr) => resolve({ code: error ? error.code : 0, stderr }));
+      child.stdin.end(stdin);
+    });
+  }
+
+  it('sends the entire argv body with stdin already at EOF', async () => {
+    const text = '  Hello, WhatsApp!\nKeep  spacing and "quotes".  ';
+    expect(await runSend([text])).toEqual({ code: 0, stderr: '' });
+    expect(requests).toEqual([{
+      url: '/internal/send',
+      body: { endpoint, text, replyToWamid: 'wamid.in' }
+    }]);
+  });
+
+  it('joins multiple body arguments with spaces', async () => {
+    expect(await runSend(['Hello,', 'WhatsApp!'])).toEqual({ code: 0, stderr: '' });
+    expect(requests).toEqual([{
+      url: '/internal/send',
+      body: { endpoint, text: 'Hello, WhatsApp!', replyToWamid: 'wamid.in' }
+    }]);
+  });
+
+  it('rejects a missing body even when stdin has text', async () => {
+    const result = await runSend([], 'ignored stdin');
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('Usage: send.js <endpoint> <message>');
+    expect(requests).toEqual([]);
+  });
+
+  it('skips [SKIP] from argv', async () => {
+    expect(await runSend(['[SKIP]'])).toEqual({ code: 0, stderr: '' });
+    expect(requests).toEqual([]);
+  });
+
+  it('sends a template marker from argv', async () => {
+    expect(await runSend(['[TEMPLATE:hello:en_US] {"1":"Ada"}'])).toEqual({ code: 0, stderr: '' });
+    expect(requests).toEqual([{
+      url: '/internal/send',
+      body: { endpoint, template: { name: 'hello', lang: 'en_US', params: { 1: 'Ada' } } }
+    }]);
+  });
+
+  it.each([
+    ['[MEDIA:image] /tmp/test image.png', 'image', '/tmp/test image.png'],
+    ['[MEDIA:file] /tmp/test file.pdf', 'document', '/tmp/test file.pdf']
+  ])('sends the media marker %s from argv', async (marker, kind, filePath) => {
+    expect(await runSend([marker])).toEqual({ code: 0, stderr: '' });
+    expect(requests).toEqual([{
+      url: '/internal/send-media',
+      body: { endpoint, kind, path: filePath, replyToWamid: 'wamid.in' }
+    }]);
+  });
+
+  it('splits long argv text and attaches the reply only to the first chunk', async () => {
+    const firstChunk = 'a'.repeat(4096);
+    const secondChunk = 'tail';
+    expect(await runSend([firstChunk + secondChunk])).toEqual({ code: 0, stderr: '' });
+    expect(requests).toEqual([
+      { url: '/internal/send', body: { endpoint, text: firstChunk, replyToWamid: 'wamid.in' } },
+      { url: '/internal/send', body: { endpoint, text: secondChunk } }
+    ]);
+  });
+});
 
 describe('scripts/send.js', () => {
   it('skips [SKIP] without calling /internal/send', async () => {
@@ -120,7 +225,7 @@ describe('scripts/send.js', () => {
   });
 
   it('surfaces media send failures as main non-zero', async () => {
-    const exitCode = await main(['1555|type:dm|msg:wamid.in'], stdinFrom('[MEDIA:file]/tmp/missing.pdf'), {
+    const exitCode = await main(['1555|type:dm|msg:wamid.in', '[MEDIA:file]/tmp/missing.pdf'], {
       config,
       internalToken,
       fetchImpl: async () => response({
@@ -133,7 +238,7 @@ describe('scripts/send.js', () => {
   });
 
   it('surfaces internal send failures as main non-zero', async () => {
-    const exitCode = await main(['1555|type:dm|msg:wamid.in'], stdinFrom('hello'), {
+    const exitCode = await main(['1555|type:dm|msg:wamid.in', 'hello'], {
       config,
       internalToken,
       fetchImpl: async () => response({
