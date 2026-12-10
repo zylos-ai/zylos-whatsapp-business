@@ -1,6 +1,7 @@
 import express from 'express';
 import { getConfig, getCredentials, isAllowed } from './lib/config.js';
 import { sendToC4 } from './lib/c4.js';
+import { openDeliveryFile, readDelivery } from './lib/delivery.js';
 import {
   downloadMedia,
   getMediaUrl,
@@ -453,6 +454,72 @@ async function handleInternalSendMedia(req, res, {
   }
 }
 
+async function handleInternalSendAttachments(req, res, {
+  openDeliveryFileFn, getCredentialsFn, getConfigFn, windowState,
+  history, uploadMediaFn, sendMediaFn, sendTextFn
+}) {
+  if (!getConfigFn().enabled) return jsonError(res, 400, 'whatsapp-business is disabled in config');
+  let packet;
+  try {
+    packet = readDelivery(req.body);
+  } catch (error) {
+    return jsonError(res, 400, error.message);
+  }
+  const { waId, type, msg } = parseEndpoint(packet.endpoint_id);
+  if (!waId || type !== 'dm') return jsonError(res, 400, 'invalid endpoint');
+  if (!packet.attachments) return jsonError(res, 400, 'missing attachments');
+  const config = getConfigFn();
+  if (config.window?.track !== false && !windowState?.isWithinWindow?.(waId)) {
+    return jsonError(res, 400, OUTSIDE_WINDOW_ERROR);
+  }
+
+  const files = [];
+  const sent = [];
+  try {
+    for (const attachment of packet.attachments) {
+      const kind = attachment.kind === 'file' ? 'document' : 'image';
+      try {
+        const file = await openDeliveryFileFn(attachment.path, kind);
+        files.push({ ...file, kind, name: attachment.name });
+      } catch (error) {
+        return jsonError(res, 400, `Attachment ${JSON.stringify(attachment.name)} refused. ${error.message}`);
+      }
+    }
+
+    const credentials = getCredentialsFn();
+    const useCaption = packet.content.length <= 1024;
+    const sendOptions = () => ({ credentials, replyToWamid: sent.length === 0 ? msg : undefined });
+    const remember = (wamid, text, name) => {
+      sent.push({ wamid, ...(name ? { name } : {}) });
+      history?.recordOutgoing?.({ wamid, wa_id: waId, text });
+    };
+    if (!useCaption) {
+      for (const text of packet.content.match(/[\s\S]{1,4096}/gu)) {
+        const wamid = await sendTextFn(waId, text, sendOptions());
+        remember(wamid, text);
+      }
+    }
+    for (const [index, file] of files.entries()) {
+      const caption = index === 0 && useCaption ? packet.content : '';
+      const buffer = await file.handle.readFile();
+      if (isMediaTooLarge(file.kind, buffer.length)) throw new Error('media_too_large');
+      const uploadedId = await uploadMediaFn(buffer, file.mimeType, file.name, { credentials });
+      const wamid = await sendMediaFn(waId, file.kind, uploadedId, {
+        ...sendOptions(), filename: file.name, caption
+      });
+      remember(wamid, caption || `[${file.kind}:${file.name}]`, file.name);
+    }
+    return res.json({ ok: true, sent });
+  } catch (error) {
+    const message = Number(error.code) === 131047 ? OUTSIDE_WINDOW_ERROR : error.message;
+    const accepted = sent.map(({ wamid, name }) => name ? `${JSON.stringify(name)} (${wamid})` : `text (${wamid})`);
+    const progress = accepted.length ? ` Meta accepted ${accepted.join(', ')}. Retrying may duplicate these messages.` : '';
+    return jsonError(res, 502, `${message}.${progress}`, error.code);
+  } finally {
+    await Promise.allSettled(files.map(file => file.handle.close()));
+  }
+}
+
 export function registerRoutes(app, {
   deduper,
   getCredentialsFn = getCredentials,
@@ -468,6 +535,7 @@ export function registerRoutes(app, {
   saveInboundMediaFn = saveInboundMedia,
   uploadMediaFn = uploadMedia,
   sendMediaFn = sendMedia,
+  openDeliveryFileFn = openDeliveryFile,
   markReadFn = markRead,
   isAllowedFn = isAllowed,
   handleMessage = null
@@ -519,6 +587,13 @@ export function registerRoutes(app, {
       jsonError(res, 500, err.message || 'send media failed', err.code);
     });
   });
+
+  app.post('/internal/send-attachments', express.json({ limit: '128kb' }), (req, res) =>
+    handleInternalSendAttachments(req, res, {
+      openDeliveryFileFn, getCredentialsFn, getConfigFn, windowState,
+      history, uploadMediaFn, sendMediaFn, sendTextFn
+    })
+  );
 
   app.get('/health', (_req, res) => {
     const credentials = getCredentialsFn();

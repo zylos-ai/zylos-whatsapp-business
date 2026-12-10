@@ -9,6 +9,11 @@ description: >-
   separate from the Baileys-based whatsapp channel.
 type: communication
 
+c4:
+  delivery: stdin
+c4_capabilities:
+  attachments: true
+
 lifecycle:
   npm: true
   service:
@@ -68,6 +73,8 @@ dependencies:
 # WhatsApp Business
 
 Official WhatsApp Business Cloud API channel for Zylos agents.
+
+Send attachments per the comm-bridge rules.
 
 ## Configuration
 

@@ -114,6 +114,12 @@ node scripts/admin.js set-mark-read true
 
 C4 calls `scripts/send.js` with the WhatsApp endpoint from inbound messages.
 
+Send attachments per the comm-bridge rules. WhatsApp sends one attachment per
+message in the requested order. A body of up to 1024 characters becomes the
+first attachment's caption. Longer bodies are sent before the attachments.
+If a batch fails after Meta accepts some messages, the error identifies those
+messages. Repeating the batch may send them again.
+
 ```text
 plain text
 [TEMPLATE:hello_world:en_US] {"1":"Ada"}

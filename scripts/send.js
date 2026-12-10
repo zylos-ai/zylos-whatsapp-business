@@ -4,6 +4,7 @@
  *
  * Usage:
  *   node scripts/send.js <endpoint> < message.txt
+ *   node scripts/send.js < delivery.json
  */
 
 import fs from 'node:fs';
@@ -11,12 +12,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DATA_DIR, getConfig } from '../src/lib/config.js';
 import { parseEndpoint } from '../src/lib/format.js';
+import { readDelivery } from '../src/lib/delivery.js';
 
 export const MAX_TEXT_CHARS = 4096;
-
-function usage() {
-  console.error('Usage: send.js <endpoint> < message');
-}
 
 export function splitText(text, maxChars = MAX_TEXT_CHARS) {
   const input = String(text ?? '');
@@ -105,26 +103,24 @@ async function postInternalSend(endpoint, payload, {
   return result;
 }
 
-async function postInternalSendMedia(endpoint, payload, {
+async function postInternalSendMedia(payload, {
   config = getConfig(),
   internalToken = readInternalToken(),
   fetchImpl = fetch
-} = {}) {
+} = {}, nativeAttachments = false) {
   if (!internalToken) {
     throw new Error('Internal token not found. Is the whatsapp-business service running?');
   }
 
-  const response = await fetchImpl(`http://127.0.0.1:${config.port || 3987}/internal/send-media`, {
+  const route = nativeAttachments ? 'send-attachments' : 'send-media';
+  const response = await fetchImpl(`http://127.0.0.1:${config.port || 3987}/internal/${route}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'X-Internal-Token': internalToken
     },
-    body: JSON.stringify({
-      endpoint,
-      ...payload
-    }),
-    signal: AbortSignal.timeout(30000)
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(nativeAttachments ? 650000 : 30000)
   });
 
   let result = null;
@@ -161,13 +157,14 @@ export async function sendContent(endpoint, content, {
   const media = parseMediaMarker(message);
   if (media) {
     const payload = {
+      endpoint,
       kind: media.kind,
       path: media.path
     };
     if (parsedEndpoint.msg) {
       payload.replyToWamid = parsedEndpoint.msg;
     }
-    return [await postInternalSendMedia(endpoint, payload, { config, internalToken, fetchImpl })];
+    return [await postInternalSendMedia(payload, { config, internalToken, fetchImpl })];
   }
 
   const chunks = splitText(message);
@@ -183,15 +180,21 @@ export async function sendContent(endpoint, content, {
 }
 
 export async function main(argv = process.argv.slice(2), stdin = process.stdin, deps = {}) {
-  if (argv.length < 1) {
-    usage();
-    return 1;
-  }
-
-  const endpoint = argv[0];
-  const content = await readStdin(stdin);
   try {
-    await sendContent(endpoint, content, deps);
+    if (argv.length > 0) {
+      const [endpoint] = argv;
+      const content = await readStdin(stdin);
+      await sendContent(endpoint, content, deps);
+      return 0;
+    }
+    if (stdin.isTTY) throw new Error('Usage: send.js <endpoint> <message>, or pipe a C4 delivery packet');
+    const packet = readDelivery(JSON.parse(await readStdin(stdin)));
+    if (packet.attachments) {
+      if (!(deps.config ?? getConfig()).enabled) throw new Error('whatsapp-business is disabled in config');
+      await postInternalSendMedia(packet, deps, true);
+      return 0;
+    }
+    await sendContent(packet.endpoint_id, packet.content, deps);
     return 0;
   } catch (err) {
     console.error(`Error: ${err.message}`);

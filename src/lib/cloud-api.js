@@ -261,6 +261,7 @@ export async function uploadMedia(buffer, mimeType, filename, {
 
 export function sendMedia(to, kind, mediaId, {
   filename,
+  caption,
   replyToWamid,
   credentials,
   fetchImpl = fetch
@@ -273,6 +274,7 @@ export function sendMedia(to, kind, mediaId, {
   const mediaPayload = mediaKey === 'document'
     ? { id: String(mediaId), filename: String(filename || 'document') }
     : { id: String(mediaId) };
+  if (caption) mediaPayload.caption = caption;
   const payload = {
     messaging_product: 'whatsapp',
     recipient_type: 'individual',

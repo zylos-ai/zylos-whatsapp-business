@@ -20,6 +20,46 @@ function stdinFrom(text) {
 }
 
 describe('scripts/send.js', () => {
+  const packet = {
+    version: 1, c4_id: 8, channel: 'whatsapp-business', session_group: 'whatsapp-business',
+    endpoint_id: '1555|type:dm|msg:wamid.in', content: 'Hello'
+  };
+
+  it('takes the endpoint and text from a stdin delivery when invoked without arguments', async () => {
+    const calls = [];
+    const exitCode = await main([], stdinFrom(JSON.stringify(packet)), {
+      config, internalToken,
+      fetchImpl: async (url, options) => {
+        calls.push([url, JSON.parse(options.body)]);
+        return response({ ok: true });
+      }
+    });
+    expect(exitCode).toBe(0);
+    expect(calls).toEqual([
+      ['http://127.0.0.1:3987/internal/send', {
+        endpoint: packet.endpoint_id, text: packet.content, replyToWamid: 'wamid.in'
+      }]
+    ]);
+  });
+
+  it('passes native attachments to the service with the packet body as literal text', async () => {
+    const delivery = {
+      ...packet,
+      content: '[SKIP]',
+      attachments: [{ kind: 'file', path: '/tmp/report.pdf', name: 'report.pdf' }]
+    };
+    const calls = [];
+    const exitCode = await main([], stdinFrom(JSON.stringify(delivery)), {
+      config, internalToken,
+      fetchImpl: async (url, options) => {
+        calls.push([url, JSON.parse(options.body)]);
+        return response({ ok: true });
+      }
+    });
+    expect(exitCode).toBe(0);
+    expect(calls).toEqual([['http://127.0.0.1:3987/internal/send-attachments', delivery]]);
+  });
+
   it('skips [SKIP] without calling /internal/send', async () => {
     let called = false;
     const result = await sendContent('1555|type:dm|msg:wamid.in', '[SKIP]', {
