@@ -1,6 +1,6 @@
 {
   "name": "zylos-whatsapp-business",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Official WhatsApp Business Platform (Cloud API) channel for Zylos agents",
   "type": "module",
   "main": "src/index.js",

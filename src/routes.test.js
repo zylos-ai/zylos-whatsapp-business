@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDeduper } from './lib/dedup.js';
@@ -347,12 +348,13 @@ describe('webhook routes', () => {
   });
 
   it('reports health without exposing secrets', async () => {
+    const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
     const res = await request(app).get('/health').expect(200);
 
     expect(res.body).toEqual({
       ok: true,
       service: 'whatsapp-business',
-      version: '0.1.0',
+      version,
       hasCredentials: true,
       phone_number_id: true,
       windowTracking: true

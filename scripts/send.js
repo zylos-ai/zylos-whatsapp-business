@@ -3,7 +3,7 @@
  * C4 Communication Bridge Interface for zylos-whatsapp-business.
  *
  * Usage:
- *   node scripts/send.js <endpoint> < message.txt
+ *   node scripts/send.js <endpoint> <message>
  */
 
 import fs from 'node:fs';
@@ -15,7 +15,7 @@ import { parseEndpoint } from '../src/lib/format.js';
 export const MAX_TEXT_CHARS = 4096;
 
 function usage() {
-  console.error('Usage: send.js <endpoint> < message');
+  console.error('Usage: send.js <endpoint> <message>');
 }
 
 export function splitText(text, maxChars = MAX_TEXT_CHARS) {
@@ -56,18 +56,6 @@ export function readInternalToken(filePath = path.join(DATA_DIR, '.internal-toke
   } catch {
     return '';
   }
-}
-
-export function readStdin(stdin = process.stdin) {
-  return new Promise((resolve, reject) => {
-    let data = '';
-    stdin.setEncoding('utf8');
-    stdin.on('data', chunk => {
-      data += chunk;
-    });
-    stdin.on('error', reject);
-    stdin.on('end', () => resolve(data));
-  });
 }
 
 async function postInternalSend(endpoint, payload, {
@@ -182,14 +170,14 @@ export async function sendContent(endpoint, content, {
   return results;
 }
 
-export async function main(argv = process.argv.slice(2), stdin = process.stdin, deps = {}) {
-  if (argv.length < 1) {
+export async function main(argv = process.argv.slice(2), deps = {}) {
+  if (argv.length < 2) {
     usage();
     return 1;
   }
 
   const endpoint = argv[0];
-  const content = await readStdin(stdin);
+  const content = argv.slice(1).join(' ');
   try {
     await sendContent(endpoint, content, deps);
     return 0;
